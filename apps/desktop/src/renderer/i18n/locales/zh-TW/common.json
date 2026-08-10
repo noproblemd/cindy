@@ -5959,7 +5959,7 @@
     },
     "planPill": {
       "step": "第 {{current}} / {{total}} 步",
-      "dismiss": "關閉計畫"
+      "dismiss": "關閉計劃"
     },
     "forkOrigin": {
       "label": "基於原任務建立"
