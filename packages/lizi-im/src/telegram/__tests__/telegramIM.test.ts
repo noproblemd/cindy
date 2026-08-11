@@ -1462,6 +1462,48 @@ describe('TelegramIM', () => {
     expect(api.calls.filter((c) => c.method === 'sendPhoto').length).toBe(1);
   });
 
+  it.each([
+    ['网络错误', new TypeError('fetch failed')],
+    ['5xx', new TelegramApiError('sendPhoto', 500, 'Internal Server Error')],
+    ['429', new TelegramApiError('sendPhoto', 429, 'Too Many Requests', 3)],
+  ])('单图发送%s时不确认已交付并标记为不可重试', async (_label, failure) => {
+    await connect();
+    const absPath = path.join(tmpDir, 'failed-single.png');
+    fs.writeFileSync(absPath, 'fake-png');
+    const originalForm = api.callForm.bind(api);
+    api.callForm = (async (method: string, form: FormData, signal?: AbortSignal) => {
+      if (method === 'sendPhoto') throw failure;
+      return originalForm(method, form, signal);
+    }) as FakeApi['callForm'];
+    const handle = await im.startStreamingText(OWNER_ID);
+    handle.addExtraImageAbsPath?.(absPath);
+
+    await handle.finalize('一张发送失败的图');
+
+    expect(handle.getDeliveredExtraImageAbsPaths?.()).toEqual([]);
+    expect(handle.getNonRetryableExtraImageAbsPaths?.()).toEqual([absPath]);
+  });
+
+  it('单图被 400 明确拒绝时保留为可安全重试', async () => {
+    await connect();
+    const absPath = path.join(tmpDir, 'rejected-single.png');
+    fs.writeFileSync(absPath, 'fake-png');
+    const originalForm = api.callForm.bind(api);
+    api.callForm = (async (method: string, form: FormData, signal?: AbortSignal) => {
+      if (method === 'sendPhoto') {
+        throw new TelegramApiError('sendPhoto', 400, 'Bad Request: invalid photo');
+      }
+      return originalForm(method, form, signal);
+    }) as FakeApi['callForm'];
+    const handle = await im.startStreamingText(OWNER_ID);
+    handle.addExtraImageAbsPath?.(absPath);
+
+    await handle.finalize('一张被明确拒绝的图');
+
+    expect(handle.getDeliveredExtraImageAbsPaths?.()).toEqual([]);
+    expect(handle.getNonRetryableExtraImageAbsPaths?.()).toEqual([]);
+  });
+
   describe('相册发送失败的回落判据', () => {
     // Telegram 没有发送端幂等键: 一次 sendMediaGroup 只要被接受, 图片就已经在
     // 聊天里了 —— 哪怕响应在网络上丢了。逐张补发会让用户看到两套同样的图, 且
@@ -1477,7 +1519,7 @@ describe('TelegramIM', () => {
 
     async function sendAlbumWith(
       failure: unknown,
-    ): Promise<{ groups: number; singles: number }> {
+    ): Promise<{ groups: number; singles: number; nonRetryable: readonly string[] }> {
       await connect();
       const originalForm = api.callForm.bind(api);
       api.callForm = (async (method: string, form: FormData, signal?: AbortSignal) => {
@@ -1490,6 +1532,7 @@ describe('TelegramIM', () => {
       return {
         groups: api.calls.filter((c) => c.method === 'sendMediaGroup').length,
         singles: api.calls.filter((c) => c.method === 'sendPhoto').length,
+        nonRetryable: handle.getNonRetryableExtraImageAbsPaths?.() ?? [],
       };
     }
 
@@ -1520,9 +1563,10 @@ describe('TelegramIM', () => {
     });
 
     it('网络错误 → 不逐张补发(可能已经发出去了)', async () => {
-      const { singles } = await sendAlbumWith(new TypeError('fetch failed'));
+      const { singles, nonRetryable } = await sendAlbumWith(new TypeError('fetch failed'));
       // 这一组宁可丢失也不重复 —— 重复的图进了聊天记录就撤不回来了。
       expect(singles).toBe(0);
+      expect(nonRetryable).toHaveLength(3);
     });
 
     it('5xx → 不逐张补发', async () => {

@@ -884,7 +884,7 @@ export class TelegramIM extends BaseIM implements ChannelIM {
           // 每次之间都有 await —— 所以核验要下沉到每次调用前, 只在批次开头查一次
           // 挡不住"第一组传完才换主人"这个窗口。
           this.assertRoundStillLive(round);
-          await this.uploadImages(messageId, imageUrls, () =>
+          return this.uploadImages(messageId, imageUrls, () =>
             this.assertRoundStillLive(round),
           );
         },
@@ -1650,6 +1650,17 @@ export class TelegramIM extends BaseIM implements ChannelIM {
       ...(inner.addExtraImageAbsPath
         ? { addExtraImageAbsPath: (absPath: string) => inner.addExtraImageAbsPath?.(absPath) }
         : {}),
+      ...(inner.getDeliveredExtraImageAbsPaths
+        ? {
+            getDeliveredExtraImageAbsPaths: () => inner.getDeliveredExtraImageAbsPaths?.() ?? [],
+          }
+        : {}),
+      ...(inner.getNonRetryableExtraImageAbsPaths
+        ? {
+            getNonRetryableExtraImageAbsPaths: () =>
+              inner.getNonRetryableExtraImageAbsPaths?.() ?? [],
+          }
+        : {}),
     };
     return wrapped;
   }
@@ -1937,9 +1948,9 @@ export class TelegramIM extends BaseIM implements ChannelIM {
     messageId: string,
     imageRefs: string[],
     assertLive?: () => void,
-  ): Promise<void> {
+  ): Promise<{ delivered: readonly string[]; nonRetryable: readonly string[] }> {
     const api = this.api;
-    if (!api || imageRefs.length === 0) return;
+    if (!api || imageRefs.length === 0) return { delivered: [], nonRetryable: [] };
     // 图片以 reply 挂回答案锚点消息: 论坛 topic 内自动跟随该 topic(裸发会
     // 落进 General), 视觉上也和答案连成一体; 锚点被删则降级普通发送。
     const { chatId, messageId: anchorNativeId } = decodeMessageId(messageId);
@@ -1951,6 +1962,7 @@ export class TelegramIM extends BaseIM implements ChannelIM {
     };
     const seen = new Set<string>();
     const absPaths: string[] = [];
+    const refsByAbsPath = new Map<string, string[]>();
     for (const ref of imageRefs) {
       let absPath: string | null = null;
       if (ref.startsWith('abs:')) {
@@ -1962,14 +1974,36 @@ export class TelegramIM extends BaseIM implements ChannelIM {
           absPath = null;
         }
       }
-      if (!absPath || seen.has(absPath)) continue;
-      seen.add(absPath);
-      absPaths.push(absPath);
+      if (!absPath) continue;
+      const refs = refsByAbsPath.get(absPath) ?? [];
+      if (!refs.includes(ref)) refs.push(ref);
+      refsByAbsPath.set(absPath, refs);
+      if (!seen.has(absPath)) {
+        seen.add(absPath);
+        absPaths.push(absPath);
+      }
     }
+    const deliveredRefs = new Set<string>();
+    const nonRetryableRefs = new Set<string>();
+    const markDelivered = (paths: string[]): void => {
+      for (const absPath of paths) {
+        for (const ref of refsByAbsPath.get(absPath) ?? []) deliveredRefs.add(ref);
+      }
+    };
+    const markNonRetryable = (paths: string[]): void => {
+      for (const absPath of paths) {
+        for (const ref of refsByAbsPath.get(absPath) ?? []) nonRetryableRefs.add(ref);
+      }
+    };
     if (absPaths.length === 1) {
       assertLive?.();
-      await this.sendSinglePhoto(chatId, absPaths[0], anchorReply);
-      return;
+      const outcome = await this.sendSinglePhoto(chatId, absPaths[0], anchorReply);
+      if (outcome === 'sent') {
+        markDelivered(absPaths);
+      } else if (outcome === 'uncertain') {
+        markNonRetryable(absPaths);
+      }
+      return { delivered: [...deliveredRefs], nonRetryable: [...nonRetryableRefs] };
     }
     for (let i = 0; i < absPaths.length; i += 10) {
       const group = absPaths.slice(i, i + 10);
@@ -1977,14 +2011,27 @@ export class TelegramIM extends BaseIM implements ChannelIM {
       // 单张不成相册, 直接走单发 —— 这条是正常路径, 不是相册失败。
       const outcome =
         group.length > 1 ? await this.sendPhotoAlbum(chatId, group, anchorReply) : 'rejected';
-      if (outcome === 'uncertain') continue; // 可能已经发出去了, 不补发
+      if (outcome === 'sent') {
+        markDelivered(group);
+        continue;
+      }
+      if (outcome === 'uncertain') {
+        markNonRetryable(group);
+        continue; // 可能已经发出去了, 不补发也不跨交互重试
+      }
       if (outcome === 'rejected') {
         for (const absPath of group) {
           assertLive?.();
-          await this.sendSinglePhoto(chatId, absPath, anchorReply);
+          const singleOutcome = await this.sendSinglePhoto(chatId, absPath, anchorReply);
+          if (singleOutcome === 'sent') {
+            markDelivered([absPath]);
+          } else if (singleOutcome === 'uncertain') {
+            markNonRetryable([absPath]);
+          }
         }
       }
     }
+    return { delivered: [...deliveredRefs], nonRetryable: [...nonRetryableRefs] };
   }
 
   private behaviorOf(): TelegramBehaviorConfig {
@@ -2056,18 +2103,36 @@ export class TelegramIM extends BaseIM implements ChannelIM {
     chatId: string,
     absPath: string,
     anchorReply?: { reply_parameters: { message_id: number; allow_sending_without_reply: true } },
-  ): Promise<void> {
+  ): Promise<'sent' | 'rejected' | 'uncertain'> {
     const api = this.api;
-    if (!api) return;
+    if (!api) return 'rejected';
+    let form: FormData;
     try {
-      const form = new FormData();
+      form = new FormData();
       form.set('chat_id', chatId);
       if (anchorReply) form.set('reply_parameters', JSON.stringify(anchorReply.reply_parameters));
       form.set('photo', new Blob([fs.readFileSync(absPath)]), path.basename(absPath));
-      await api.callForm('sendPhoto', form);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.log.warn(`telegram image upload failed: ${msg}`);
+      this.log.warn(`telegram image assembly failed before send: ${msg}`);
+      return 'rejected';
+    }
+    try {
+      await api.callForm('sendPhoto', form);
+      return 'sent';
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        err instanceof TelegramApiError &&
+        err.errorCode >= 400 &&
+        err.errorCode < 500 &&
+        err.errorCode !== 429
+      ) {
+        this.log.warn(`telegram image upload rejected: ${msg}`);
+        return 'rejected';
+      }
+      this.log.warn(`telegram image upload outcome unknown, not retrying: ${msg}`);
+      return 'uncertain';
     }
   }
 
