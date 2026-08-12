@@ -2671,6 +2671,157 @@ describe('codex proxy host', () => {
     clearSessionProvider('session-gateway-passthrough');
   });
 
+  it('routes XD Gateway Grok through the Chat bridge without dropping plugin tools', async () => {
+    const host = await freshCodexProxyHost();
+    const { setXdGatewayModels } = await import('../active-catalog.js');
+    const { setSessionProvider, clearSessionProvider } = await import('../session-provider-store.js');
+    setXdGatewayModels([{ id: 'x-ai/grok-4.5', agents: ['codex'] }]);
+    host.setCodexProxyGatewayKeyReader(() => 'xd-gateway-key');
+    host.registerComposed('session-xd-grok', 'thread-xd-grok', 'PRODUCT_PROMPT');
+    setSessionProvider('session-xd-grok', 'xd');
+
+    const body = {
+      model: 'x-ai/grok-4.5',
+      tools: [
+        { type: 'namespace', name: 'multi_agent_v1', tools: [{ type: 'function', name: 'close_agent' }] },
+        { type: 'custom', name: 'apply_patch' },
+        { type: 'tool_search' },
+        { type: 'web_search', external_web_access: false },
+      ],
+      tool_choice: { type: 'web_search' },
+      input: 'hello',
+    };
+    const ctx = {
+      reqId: 1,
+      method: 'POST',
+      url: '/responses',
+      headers: { 'thread-id': 'thread-xd-grok' },
+    };
+    const decision = await Promise.resolve(host.createModelRoutingTransform()(body, ctx));
+    expect(decision).toEqual(expect.objectContaining({ localHandler: expect.any(Function) }));
+    expect(mockState.createResponsesChatHandler).toHaveBeenCalledWith(
+      expect.objectContaining({
+        upstreamBase: `${XD_GATEWAY_BASE_URL}/v1`,
+        buildHeaders: expect.any(Function),
+      }),
+      expect.anything(),
+    );
+    const config = (mockState.createResponsesChatHandler.mock.calls as unknown as Array<[
+      { buildHeaders: () => Promise<Record<string, string>> },
+    ]>).at(-1)?.[0];
+    expect(await config?.buildHeaders()).toEqual({ authorization: 'Bearer xd-gateway-key' });
+
+    const res = {} as never;
+    await decision?.localHandler?.({
+      rawBody: Buffer.from(JSON.stringify(body)),
+      parsedBody: body,
+      ctx,
+      res,
+    });
+    const bridge = mockState.createResponsesChatHandler.mock.results.at(-1)?.value as
+      | { handle: ReturnType<typeof vi.fn> }
+      | undefined;
+    expect(bridge?.handle).toHaveBeenCalledWith({
+      parsedBody: {
+        ...body,
+        tools: body.tools.slice(0, 3),
+        tool_choice: 'auto',
+        instructions: 'PRODUCT_PROMPT',
+      },
+      res,
+    });
+
+    clearSessionProvider('session-xd-grok');
+    setXdGatewayModels([]);
+    host.setCodexProxyGatewayKeyReader(() => null);
+  });
+
+  it('routes an implicit XD Gateway Grok session through the Chat bridge', async () => {
+    const host = await freshCodexProxyHost();
+    const { getActiveCatalog, setXdGatewayModels } = await import('../active-catalog.js');
+    const { setProviderViewsReader } = await import('../provider-route.js');
+    const { clearSessionProvider } = await import('../session-provider-store.js');
+    setXdGatewayModels([{ id: 'x-ai/grok-4.5', agents: ['codex'] }]);
+    setProviderViewsReader(async () => getActiveCatalog().providers.map((provider) => ({
+      ...provider,
+      connected: provider.id === 'xd',
+    })));
+    host.setCodexProxyGatewayKeyReader(() => 'xd-gateway-key');
+    host.registerComposed('session-implicit-xd-grok', 'thread-implicit-xd-grok', 'PRODUCT_PROMPT');
+    clearSessionProvider('session-implicit-xd-grok');
+
+    const ctx = {
+      reqId: 1,
+      method: 'POST',
+      url: '/responses',
+      headers: { 'thread-id': 'thread-implicit-xd-grok' },
+    };
+    const decision = await Promise.resolve(host.createModelRoutingTransform()(
+      { model: 'x-ai/grok-4.5', input: 'hello' },
+      ctx,
+    ));
+    expect(decision).toEqual(expect.objectContaining({ localHandler: expect.any(Function) }));
+
+    host.unregister('session-implicit-xd-grok');
+    setProviderViewsReader(async () => []);
+    setXdGatewayModels([]);
+    host.setCodexProxyGatewayKeyReader(() => null);
+  });
+
+  it('keeps the ChatGPT fallback when XD Gateway credentials are unavailable', async () => {
+    const host = await freshCodexProxyHost();
+    const { setXdGatewayModels } = await import('../active-catalog.js');
+    const { setSessionProvider, clearSessionProvider } = await import('../session-provider-store.js');
+    setXdGatewayModels([{ id: 'x-ai/grok-4.5', agents: ['codex'] }]);
+    host.registerComposed('session-xd-grok-fallback', 'thread-xd-grok-fallback', 'PRODUCT_PROMPT');
+    setSessionProvider('session-xd-grok-fallback', 'xd');
+    host.setCodexProxyAuthInjection('oauth-bearer');
+    host.setCodexProxyGatewayKeyReader(() => null);
+
+    const decision = host.createModelRoutingTransform()({
+      model: 'x-ai/grok-4.5',
+      tools: [{ type: 'namespace', name: 'multi_agent_v1', tools: [] }],
+      input: 'hello',
+    }, {
+      reqId: 1,
+      method: 'POST',
+      url: '/responses',
+      headers: { 'thread-id': 'thread-xd-grok-fallback' },
+    });
+    expect(decision).toEqual({
+      upstreamOverride: 'https://chatgpt.com/backend-api/codex',
+    });
+
+    host.clearCodexProxyAuthInjection();
+    clearSessionProvider('session-xd-grok-fallback');
+    setXdGatewayModels([]);
+  });
+
+  it('keeps non-Grok XD Gateway models on native Responses', async () => {
+    const host = await freshCodexProxyHost();
+    const { setXdGatewayModels } = await import('../active-catalog.js');
+    const { setSessionProvider, clearSessionProvider } = await import('../session-provider-store.js');
+    setXdGatewayModels([{ id: 'deepseek/deepseek-v4-pro', agents: ['codex'] }]);
+    host.setCodexProxyGatewayKeyReader(() => 'xd-gateway-key');
+    host.registerComposed('session-xd-deepseek', 'thread-xd-deepseek', 'PRODUCT_PROMPT');
+    setSessionProvider('session-xd-deepseek', 'xd');
+
+    const decision = host.createModelRoutingTransform()({
+      model: 'deepseek/deepseek-v4-pro',
+      input: 'hello',
+    }, {
+      reqId: 1,
+      method: 'POST',
+      url: '/responses',
+      headers: { 'thread-id': 'thread-xd-deepseek' },
+    });
+    expect(decision).toBeNull();
+
+    clearSessionProvider('session-xd-deepseek');
+    setXdGatewayModels([]);
+    host.setCodexProxyGatewayKeyReader(() => null);
+  });
+
   it('normalizes xAI Codex Responses body before forwarding requests', async () => {
     const host = await freshCodexProxyHost();
     const { setSessionProvider, clearSessionProvider } = await import('../session-provider-store.js');
