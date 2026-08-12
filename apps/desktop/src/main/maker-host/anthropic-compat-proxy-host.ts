@@ -86,6 +86,7 @@ import {
   recordClaudeApiActivity,
 } from './claude-session-background-activity.js';
 import { authenticatePiProxySession } from './pi-proxy-session-auth.js';
+import { createXdToolResultImageNoticeTransform } from './xd-tool-result-image-notice.js';
 
 // scope = 'cc-proxy' → logger.ts 的 emit() 路由把这条流量并入统一 agent 流
 // (agent-*.ndjson, source=proxy)。child(sub) 会继续保持 'cc-proxy/sub' 前缀, routing 一致。
@@ -440,6 +441,7 @@ export async function ensureAnthropicCompatProxyReady(): Promise<void> {
         // LiteLLM/provider adapter 可能把 provider_specific_fields(null) 挂到 tool_use 上，
         // 严格 Anthropic 入站 schema 不接受该扩展字段。
         stripToolUseProviderSpecificFields,
+        createXdToolResultImageNoticeTransform(claudeUpstreamEndpoint),
         stripNonAnthropicFields,
       ],
       recoveryRules: [
