@@ -634,8 +634,8 @@
         "zh-CN": "簡體中文",
         "en": "English",
         "ja": "日本語",
-    "ko": "한국어",
-    "zh-TW": "繁體中文"
+        "ko": "한국어",
+        "zh-TW": "繁體中文"
       }
     },
     "userProfile": {
@@ -2533,7 +2533,7 @@
       },
       "android": {
         "title": "Android 自動化",
-          "description": "讓 Agent 透過 ADB 檢查並操作已連線的 Android 裝置",
+        "description": "讓 Agent 透過 ADB 檢查並操作已連線的 Android 裝置",
         "toggleAria": "切換 Android 自動化",
         "refresh": "重新檢查",
         "toggleHint": "這個全域性開關只對之後新建的 Agent 會話生效；已在執行的 Agent 會話不受影響。",
@@ -3439,6 +3439,55 @@
       "install": "安裝插件…",
       "empty": "還沒有安裝任何插件",
       "emptyHint": "可從插件市場安裝，或點選右上角匯入 .cindy 檔案",
+      "recovery": {
+        "prompt": {
+          "title": "發現 {{count}} 個可恢復的插件",
+          "title_one": "發現 {{count}} 個可恢復的插件",
+          "title_other": "發現 {{count}} 個可恢復的插件",
+          "description": "這些插件仍在本機，但安裝記錄意外中斷。Cindy 會逐一核對全部檔案；只有完全一致的插件才會恢復，其他插件保持原樣。",
+          "restore": "恢復插件",
+          "keep": "保持現狀且不再提示",
+          "reviewRemaining": "{{count}} 個插件的內容或來源無法安全核對，已原樣保留，可在插件頁繼續處理。",
+          "reviewRemaining_one": "{{count}} 個插件的內容或來源無法安全核對，已原樣保留，可在插件頁繼續處理。",
+          "reviewRemaining_other": "{{count}} 個插件的內容或來源無法安全核對，已原樣保留，可在插件頁繼續處理。",
+          "failed": "未能完成插件恢復檢查。插件和配置未被改動，可在插件頁重試。"
+        },
+        "reminder": "部分插件可能需要恢復，請到插件頁查看 {{count}} 個候選項。",
+        "reminder_other": "部分插件可能需要恢復，請到插件頁查看 {{count}} 個候選項。",
+        "inline": {
+          "title": "插件恢復需要處理",
+          "pending": "有 {{count}} 個插件仍在本機，等待你確認恢復。",
+          "pending_one": "有 {{count}} 個插件仍在本機，等待你確認恢復。",
+          "pending_other": "有 {{count}} 個插件仍在本機，等待你確認恢復。",
+          "review": "無法安全確認 {{count}} 個插件仍是原來安裝的內容。它們保持不變；可從原來源重新安裝，或暫不處理。",
+          "review_one": "無法安全確認 {{count}} 個插件仍是原來安裝的內容。它保持不變；可從原來源重新安裝，或暫不處理。",
+          "review_other": "無法安全確認 {{count}} 個插件仍是原來安裝的內容。它們保持不變；可從原來源重新安裝，或暫不處理。",
+          "deferred": "恢復檢查正在等待穩定的帳號和插件來源。",
+          "failed": "恢復檢查沒有完成。插件和配置未被改動，可以重試。",
+          "retry": "重新檢查",
+          "retrying": "正在檢查…",
+          "keep": "不再提醒",
+          "muted": "已關閉提醒",
+          "restoreOne": "恢復",
+          "restoreAll": "恢復安全匹配項（{{count}}）",
+          "truncated": "共有 {{count}} 個候選項，目前展示各類候選的安全樣本；處理後可重新檢查。"
+        },
+        "reason": {
+          "exact-match": "來源和本機記錄一致；恢復前 Cindy 還會逐一核對檔案。",
+          "source-mismatch": "記錄的來源已不一致。請從可信來源重新安裝，或保持現狀。",
+          "manifest-mismatch": "本機清單與安裝記錄不一致，已保持原樣。",
+          "legacy-unverifiable": "舊記錄無法證明原始來源，已保持原樣。",
+          "source-unavailable": "來源暫時不可用。重新連線後再檢查。",
+          "content-unavailable": "暫時無法完整讀取本機插件，請稍後再檢查。",
+          "content-mismatch": "完整檔案核對與記錄來源不一致，已保持原樣。"
+        },
+        "notice": {
+          "single": "已恢復插件「{{name}}」",
+          "multiple": "已恢復 {{count}} 個插件",
+          "multiple_one": "已恢復 {{count}} 個插件",
+          "multiple_other": "已恢復 {{count}} 個插件"
+        }
+      },
       "reapproval": {
         "badge": "需要重新確認權限",
         "action": "重新確認權限",

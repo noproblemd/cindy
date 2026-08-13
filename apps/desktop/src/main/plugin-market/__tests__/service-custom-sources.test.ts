@@ -105,6 +105,7 @@ import {
   type PluginMarketInstallationRecord,
 } from '../ledger';
 import { PluginMarketService } from '../service';
+import { PluginRecoveryStore } from '../recoveryStore';
 import { MarketSourceManager } from '../sources';
 import { MarketSourceStore } from '../sources/store';
 import type { PluginMarketApi } from '../api';
@@ -251,7 +252,12 @@ function harness(items: VisiblePluginSummary[], marketDirs: Array<{ name: string
     api,
     ledger,
     sourceStore,
-    service: new PluginMarketService(api as unknown as PluginMarketApi, ledger, sourceStore),
+    service: new PluginMarketService(
+      api as unknown as PluginMarketApi,
+      ledger,
+      sourceStore,
+      new PluginRecoveryStore(path.join(root, 'ledger.json')),
+    ),
   };
 }
 
@@ -500,6 +506,88 @@ describe('PluginMarketService 自定义市场聚合', () => {
       version: '2.0.0',
       enabled: true,
     });
+  });
+
+  it('offers and verifies an exact local-market recovery without reinstalling', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-custom-recovery-'));
+    roots.push(root);
+    const dir = writeLocalMarket(root, 'team-lib', [{ rel: 'plugins/alpha', id: 'alpha' }]);
+    const installedDir = path.join(root, 'installed-alpha');
+    fs.cpSync(path.join(dir, 'plugins', 'alpha'), installedDir, { recursive: true });
+    runtime.ghosts = [{ manifest: ghostManifest('alpha'), dir: installedDir, enabled: true }];
+    const h = harness([], [{ name: 'team-lib', dir }]);
+    const pluginId = customMarketPluginId('team-lib', 'alpha');
+    h.ledger.upsertInstallation({
+      pluginId,
+      ghostId: 'alpha',
+      releaseId: customMarketReleaseId('team-lib', 'alpha', '1.0.0'),
+      version: '1.0.0',
+      sha256: 'custom-unverified',
+      scope: 'public',
+      organizationId: null,
+      source: 'local-market',
+      installed: true,
+      updatedAt: '2026-07-30T02:00:00.000Z',
+      sourceKey: marketSourceKey({ type: 'local', path: dir }),
+      manifestDigest: ghostManifestDigest(ghostManifest('alpha')),
+    });
+    h.ledger.markRemoved('alpha', 'user-1');
+
+    await h.service.snapshot();
+    const status = h.service.recoveryStatus();
+    expect(status).toMatchObject({
+      state: 'pending',
+      proposal: { candidates: [{ ghostId: 'alpha', sourceType: 'local-market' }] },
+    });
+    expect(h.ledger.installationForGhost('alpha')?.installed).toBe(false);
+
+    const result = await h.service.resolveRecovery(status.proposal!.proposalId, 'restore');
+    expect(result).toMatchObject({ restoredCount: 1, reviewCount: 0 });
+    expect(h.ledger.installationForGhost('alpha')?.installed).toBe(true);
+    expect(h.ledger.isDefaultInstallSuppressed('user-1', pluginId)).toBe(false);
+    expect(runtime.install).not.toHaveBeenCalled();
+  });
+
+  it('keeps recovery deferred while its configured local source is unreadable', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-custom-recovery-offline-'));
+    roots.push(root);
+    const dir = writeLocalMarket(root, 'team-lib', [{ rel: 'plugins/alpha', id: 'alpha' }]);
+    const installedDir = path.join(root, 'installed-alpha');
+    fs.cpSync(path.join(dir, 'plugins', 'alpha'), installedDir, { recursive: true });
+    runtime.ghosts = [{ manifest: ghostManifest('alpha'), dir: installedDir, enabled: true }];
+    const h = harness([], [{ name: 'team-lib', dir }]);
+    const pluginId = customMarketPluginId('team-lib', 'alpha');
+    h.ledger.upsertInstallation({
+      pluginId,
+      ghostId: 'alpha',
+      releaseId: customMarketReleaseId('team-lib', 'alpha', '1.0.0'),
+      version: '1.0.0',
+      sha256: 'custom-unverified',
+      scope: 'public',
+      organizationId: null,
+      source: 'local-market',
+      installed: true,
+      updatedAt: '2026-07-30T02:00:00.000Z',
+      sourceKey: marketSourceKey({ type: 'local', path: dir }),
+      manifestDigest: ghostManifestDigest(ghostManifest('alpha')),
+    });
+    h.ledger.markRemoved('alpha', 'user-1');
+    fs.rmSync(dir, { recursive: true, force: true });
+
+    await h.service.snapshot();
+
+    const status = h.service.recoveryStatus();
+    expect(status).toMatchObject({
+      state: 'deferred',
+      proposal: { candidates: [{ ghostId: 'alpha', sourceType: 'local-market' }] },
+    });
+    await expect(
+      h.service.resolveRecovery(status.proposal!.proposalId, 'keep'),
+    ).resolves.toMatchObject({ status: { proposal: { notificationMuted: true } } });
+    expect(h.service.recoveryStatus().proposal?.candidates).toEqual(
+      expect.arrayContaining([expect.objectContaining({ ghostId: 'alpha' })]),
+    );
+    expect(h.ledger.installationForGhost('alpha')?.installed).toBe(false);
   });
 });
 
@@ -2185,6 +2273,58 @@ describe('PluginMarketService 自定义市场 detail/install', () => {
     });
   });
 
+  it('recovers a custom install when its source only differs by packer-excluded artifacts', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-custom-fixture-'));
+    roots.push(root);
+    const dir = writeLocalMarket(root, 'team-lib', [{ rel: 'plugins/alpha', id: 'alpha' }]);
+    const sourcePluginDir = path.join(dir, 'plugins', 'alpha');
+    fs.mkdirSync(path.join(sourcePluginDir, '.git'));
+    fs.mkdirSync(path.join(sourcePluginDir, 'node_modules', 'dep'), { recursive: true });
+    fs.writeFileSync(path.join(sourcePluginDir, '.git', 'HEAD'), 'ref: refs/heads/main');
+    fs.writeFileSync(path.join(sourcePluginDir, '.env'), 'TOKEN=not-packaged');
+    fs.writeFileSync(path.join(sourcePluginDir, 'node_modules', 'dep', 'index.js'), 'ignored');
+    fs.writeFileSync(path.join(sourcePluginDir, 'previous.cindy'), 'ignored');
+
+    const installedDir = path.join(root, 'installed-alpha');
+    fs.mkdirSync(installedDir, { recursive: true });
+    fs.writeFileSync(path.join(installedDir, 'ghost.json'), JSON.stringify(ghostManifest('alpha')));
+    fs.writeFileSync(path.join(installedDir, 'main.js'), '// entry');
+    fs.writeFileSync(path.join(installedDir, '.disabled'), '');
+    runtime.ghosts = [{ manifest: ghostManifest('alpha'), dir: installedDir, enabled: false }];
+
+    const h = harness([], [{ name: 'team-lib', dir }]);
+    const pluginId = customMarketPluginId('team-lib', 'alpha');
+    h.ledger.upsertInstallation({
+      pluginId,
+      ghostId: 'alpha',
+      releaseId: customMarketReleaseId('team-lib', 'alpha', '1.0.0'),
+      version: '1.0.0',
+      sha256: 'custom-unverified',
+      scope: 'public',
+      organizationId: null,
+      source: 'local-market',
+      installed: true,
+      updatedAt: '2026-07-30T02:00:00.000Z',
+      sourceKey: marketSourceKey({ type: 'local', path: dir }),
+      manifestDigest: ghostManifestDigest(ghostManifest('alpha')),
+    });
+    h.ledger.markRemoved('alpha', 'user-1');
+
+    await h.service.snapshot();
+    const proposal = h.service.recoveryStatus().proposal;
+    expect(proposal?.candidates).toEqual([
+      expect.objectContaining({ pluginId, ghostId: 'alpha', sourceType: 'local-market' }),
+    ]);
+
+    const result = await h.service.resolveRecovery(proposal!.proposalId, 'restore');
+    expect(result).toMatchObject({ restoredCount: 1, reviewCount: 0 });
+    expect(h.ledger.installationForGhost('alpha')).toMatchObject({
+      installed: true,
+      source: 'local-market',
+    });
+    expect(fs.existsSync(path.join(installedDir, '.disabled'))).toBe(true);
+  });
+
   it('adds a local source only through the native directory picker', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-custom-fixture-'));
     roots.push(root);
@@ -2236,11 +2376,19 @@ describe('PluginMarketService 自定义市场 detail/install', () => {
       source: 'local-market',
       installed: true,
       updatedAt: '2026-07-30T02:00:00.000Z',
+      sourceKey: marketSourceKey({ type: 'local', path: dir }),
+      manifestDigest: ghostManifestDigest(ghostManifest('alpha')),
     });
 
     await expect(h.service.uninstall(pluginId)).resolves.toEqual({ ok: true });
     expect(runtime.uninstall).toHaveBeenCalledWith('alpha', { skipMarketLedger: true });
     expect(h.ledger.installationForGhost('alpha')?.installed).toBe(false);
+
+    const installedDir = path.join(root, 'installed-alpha');
+    fs.cpSync(path.join(dir, 'plugins', 'alpha'), installedDir, { recursive: true });
+    runtime.ghosts = [{ manifest: ghostManifest('alpha'), dir: installedDir, enabled: true }];
+    await h.service.snapshot();
+    expect(h.service.recoveryStatus().state).toBe('none');
   });
 
   it('结构守卫:service.ts 不允许出现按路径的 readFile/readFileSync', async () => {

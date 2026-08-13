@@ -5,7 +5,7 @@
  * - FORGE_GUIDE:随主机版本走的《意识编写手册》,经总机 ghost_forge_guide
  *   喂给 agent——替代"人读的作者文档",同事对 AI 说"帮我做个 XX 意识"即可;
  * - packGhostDir:源码目录 → 校验(与装入同一套 validateGhostManifest)→
- *   打包 .cindy 到源码目录自身(id-version.cindy,同名覆盖;shouldSkip 跳过
+ *   打包 .cindy 到源码目录自身(id-version.cindy,同名覆盖;共享内容规则跳过
  *   *.cindy 防套娃)。装入确认弹窗由调用方(mcp-integrations 接线)经双击
  *   转交通道触发,本文件不碰 UI。
  *
@@ -40,6 +40,7 @@ import {
   ghostManualLogicalPathForEntry,
 } from './ghostManualValidation.js';
 import { validateGhostLocaleResourcesInDirectory } from './ghostLocaleFiles.js';
+import { shouldSkipGhostPackEntry } from './ghostPackageContentRules.js';
 import { GHOST_SIGNATURE_FILE } from './ghostSignature.js';
 import { isPathInsideDir } from './dirDeposit.js';
 import { checkSkillMdConsistency } from './skillSlot.js';
@@ -956,7 +957,7 @@ async function buildGhostPackage(
     ): Promise<Exclude<ForgePackResult, { ok: true }> | null> => {
       const entries = await fs.promises.readdir(cur, { withFileTypes: true });
       for (const e of entries) {
-        if (shouldSkip(e.name)) continue;
+        if (shouldSkipGhostPackEntry(e.name)) continue;
         const abs = path.join(cur, e.name);
         const rel = relBase ? `${relBase}/${e.name}` : e.name;
         const foldedRel = rel.toLowerCase();
@@ -1095,7 +1096,7 @@ async function buildGhostPackage(
       return { ok: false, errorCode: 'TOO_LARGE', message: `文件过多(上限 ${maxFiles} 个)` };
     }
 
-    // 5) 生成 zip buffer。文件收集在此之前完成 + shouldSkip 跳过 *.cindy,
+    // 5) 生成 zip buffer。文件收集在此之前完成 + 共享内容规则跳过 *.cindy,
     // 产物自身不会进包;写盘位置由调用方决定(packGhostDir 进源码目录,
     // packGhostDirToFile 进调用方指定路径)。
     const zip = new JSZip();

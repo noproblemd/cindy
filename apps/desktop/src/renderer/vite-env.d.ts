@@ -1580,6 +1580,17 @@ interface ElectronAPI {
       import('../shared/pluginMarket').PluginUpgradeUserNotice | null
     >;
     onUpgradeNoticeAvailable: (callback: () => void) => () => void;
+    recoveryStatus: () => Promise<import('../shared/pluginMarket').PluginRecoveryStatus>;
+    resolveRecovery: (
+      proposalId: string,
+      decision: import('../shared/pluginMarket').PluginRecoveryDecision,
+      candidateIds?: string[],
+    ) => Promise<import('../shared/pluginMarket').PluginRecoveryResolution>;
+    onRecoveryAvailable: (callback: () => void) => () => void;
+    consumeRecoveryNotice: () => Promise<
+      import('../shared/pluginMarket').PluginRecoveryUserNotice | null
+    >;
+    onRecoveryNoticeAvailable: (callback: () => void) => () => void;
     listSources: () => Promise<import('../shared/pluginMarket').MarketSourceSummary[]>;
     pickLocalSource: (
       defaultPath?: string,

@@ -18,6 +18,7 @@ const runtime = vi.hoisted(() => ({
     approval?: GhostInstallApproval;
   }>,
   install: vi.fn(),
+  inspect: vi.fn(),
   uninstall: vi.fn(),
   builtinRemoved: new Set<string>(),
   accountGhostAvailable: true,
@@ -67,6 +68,7 @@ vi.mock('../../cindy-brain/index.js', () => ({
           revision: '00000000-0000-4000-8000-000000000001',
         },
       })),
+    inspect: runtime.inspect,
   }),
   isGhostAvailableForActiveSession: vi.fn(() => runtime.accountGhostAvailable),
   installOrUpdateMarketGhostPackage: runtime.install,
@@ -86,7 +88,8 @@ import type {
   VisiblePluginSummary,
 } from '@cindy/plugin-protocol';
 
-import { withGhostInstallLock } from '../../cindy-brain/ghostInstallLock';
+import { isGhostInstallLockHeld, withGhostInstallLock } from '../../cindy-brain/ghostInstallLock';
+import { installedGhostContentDigest } from '../../cindy-brain/ghostPackageContentDigest';
 import { GhostPackagePermissionReviewRequiredError } from '../../cindy-brain/packagePermissionReview';
 import {
   PluginMarketLedger,
@@ -94,6 +97,7 @@ import {
   type PluginMarketInstallationRecord,
 } from '../ledger';
 import { PluginMarketService } from '../service';
+import { PluginRecoveryStore } from '../recoveryStore';
 import type { PluginMarketApi } from '../api';
 
 const roots: string[] = [];
@@ -112,6 +116,7 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
 afterEach(() => {
   runtime.ghosts = [];
   runtime.install.mockReset();
+  runtime.inspect.mockReset();
   runtime.uninstall.mockReset();
   runtime.builtinRemoved.clear();
   runtime.accountGhostAvailable = true;
@@ -207,6 +212,7 @@ function harness(items: VisiblePluginSummary[], removals: PluginRemovalNotice[] 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-plugin-service-'));
   roots.push(root);
   const ledger = new PluginMarketLedger(path.join(root, 'ledger.json'));
+  const recoveryStore = new PluginRecoveryStore(path.join(root, 'ledger.json'));
   const api = {
     listAll: vi.fn(async () => ({ plugins: items, removals })),
     detail: vi.fn(async (pluginId: string): Promise<VisiblePluginDetail> => {
@@ -230,7 +236,13 @@ function harness(items: VisiblePluginSummary[], removals: PluginRemovalNotice[] 
   return {
     api,
     ledger,
-    service: new PluginMarketService(api as unknown as PluginMarketApi, ledger),
+    recoveryStore,
+    service: new PluginMarketService(
+      api as unknown as PluginMarketApi,
+      ledger,
+      undefined,
+      recoveryStore,
+    ),
   };
 }
 
@@ -995,11 +1007,7 @@ describe('PluginMarketService migration and defaultInstall', () => {
     const h = harness([item]);
     const confirmReview = vi.fn(async () => true);
 
-    const installing = h.service.install(
-      item.id,
-      reviewedInstallOptions(item),
-      confirmReview,
-    );
+    const installing = h.service.install(item.id, reviewedInstallOptions(item), confirmReview);
     await commitStarted.promise;
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(fs.existsSync(reviewedTempPath)).toBe(true);
@@ -2035,6 +2043,21 @@ describe('PluginMarketService migration and defaultInstall', () => {
     expect(h.ledger.isDefaultInstallSuppressed('user-1', item.id)).toBe(true);
   });
 
+  it('keeps the explicit-uninstall opt-out when the recovery receipt cannot be written', async () => {
+    const item = summary({ defaultInstall: true });
+    const h = harness([item]);
+    h.ledger.upsertInstallation(recordForTest(item));
+    vi.spyOn(h.recoveryStore, 'recordRemoval').mockImplementationOnce(() => {
+      throw new Error('receipt locked');
+    });
+
+    const complete = h.service.prepareLocalUninstallTracking(item.ghostId);
+    await complete?.();
+
+    expect(h.ledger.installationForGhost(item.ghostId)?.installed).toBe(false);
+    expect(h.ledger.isDefaultInstallSuppressed('user-1', item.id)).toBe(true);
+  });
+
   it('does not reinstall a default Plugin when a snapshot races its explicit uninstall', async () => {
     const item = summary({ defaultInstall: true });
     const h = harness([item]);
@@ -2062,9 +2085,7 @@ describe('PluginMarketService migration and defaultInstall', () => {
     const completeLocalUninstall = h.service.prepareLocalUninstallTracking(item.ghostId);
     expect(completeLocalUninstall).not.toBeNull();
 
-    const downloadMock = vi.mocked(
-      (await import('../download.js')).downloadVerifiedPlugin,
-    );
+    const downloadMock = vi.mocked((await import('../download.js')).downloadVerifiedPlugin);
     const downloadStarted = deferred();
     const downloadGate = deferred();
     downloadMock.mockImplementationOnce(async () => {
@@ -2185,6 +2206,95 @@ describe('PluginMarketService migration and defaultInstall', () => {
     });
   });
 
+  it('verifies and purges an exact legacy organization package before creating provenance', async () => {
+    const notice = removal();
+    const item = summary({
+      scope: 'organization',
+      organizationId: notice.organizationId,
+    });
+    const h = harness([item], [notice]);
+    const installDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-market-legacy-purge-'));
+    roots.push(installDir);
+    fs.writeFileSync(path.join(installDir, 'ghost.json'), JSON.stringify(manifest()));
+    fs.writeFileSync(path.join(installDir, 'main.js'), 'module.exports = "official";');
+    const contentDigest = await installedGhostContentDigest(installDir);
+    runtime.ghosts = [{ ...ghostEntry(notice.ghostId), dir: installDir }];
+    runtime.inspect.mockImplementation(async () => {
+      expect(isGhostInstallLockHeld(notice.ghostId)).toBe(true);
+      return {
+        manifest: manifest(),
+        canonicalManifest: manifest(),
+        trust: {
+          level: 'unverified',
+          publisherSigned: false,
+          publisherVerified: false,
+          reviewed: false,
+        },
+        packageSha256: item.currentRelease.sha256,
+        contentDigest: contentDigest!,
+      };
+    });
+    let catalogReads = 0;
+    h.api.listAll.mockImplementation(async () => {
+      catalogReads += 1;
+      if (catalogReads === 2) expect(isGhostInstallLockHeld(notice.ghostId)).toBe(true);
+      return { plugins: [item], removals: [notice] };
+    });
+    mockUninstallDropsGhost();
+
+    await expect(h.service.snapshot()).resolves.toMatchObject({
+      items: [],
+      unavailableReason: null,
+    });
+
+    expect(h.api.listAll).toHaveBeenCalledTimes(2);
+    expect(runtime.uninstall).toHaveBeenCalledWith(notice.ghostId, {
+      skipMarketLedger: true,
+    });
+    const record = h.ledger.installationForGhost(notice.ghostId);
+    expect(record).toMatchObject({
+      pluginId: notice.pluginId,
+      ghostId: notice.ghostId,
+      source: 'market',
+      installed: false,
+    });
+    expect(h.recoveryStore.hasRemovalReceipt(record!)).toBe(true);
+    expect(h.ledger.isDefaultInstallSuppressed('user-1', notice.pluginId)).toBe(false);
+    expect(h.service.consumeRemovalNotice()).toEqual({ count: 1, name: 'Test Plugin' });
+  });
+
+  it('does not purge a ledgerless same-id local package whose bytes lack official provenance', async () => {
+    const notice = removal();
+    const item = summary({
+      scope: 'organization',
+      organizationId: notice.organizationId,
+    });
+    const h = harness([item], [notice]);
+    const installDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-market-local-collision-'));
+    roots.push(installDir);
+    fs.writeFileSync(path.join(installDir, 'ghost.json'), JSON.stringify(manifest()));
+    fs.writeFileSync(path.join(installDir, 'main.js'), 'module.exports = "local replacement";');
+    runtime.ghosts = [{ ...ghostEntry(notice.ghostId), dir: installDir }];
+    runtime.inspect.mockResolvedValue({
+      manifest: manifest(),
+      canonicalManifest: manifest(),
+      trust: {
+        level: 'unverified',
+        publisherSigned: false,
+        publisherVerified: false,
+        reviewed: false,
+      },
+      packageSha256: item.currentRelease.sha256,
+      contentDigest: 'f'.repeat(64),
+    });
+
+    await h.service.snapshot();
+
+    expect(runtime.uninstall).not.toHaveBeenCalled();
+    expect(h.ledger.installationForGhost(notice.ghostId)).toBeNull();
+    expect(h.service.consumeRemovalNotice()).toBeNull();
+  });
+
   it.each([
     ['missing ledger record', null],
     ['different pluginId', removalRecord({ pluginId: `c${'b'.repeat(24)}` })],
@@ -2196,11 +2306,7 @@ describe('PluginMarketService migration and defaultInstall', () => {
       'local marketplace source',
       removalRecord({ source: 'local-market', sourceKey: '["local","dir"]' }),
     ],
-    ['already removed record', removalRecord({ installed: false })],
     ['public scope record', removalRecord({ scope: 'public', organizationId: null })],
-    // 记录带溯源摘要但运行时包对不上(此处 ghost.json 不可读=摘要 null):占位的
-    // 已不是市场装的那份包,按 fail-closed 口径不删。
-    ['stale manifest digest', removalRecord({ manifestDigest: 'f'.repeat(64) })],
   ] as const)(
     'skips a server removal with %s without touching the ledger',
     async (_label, record) => {
@@ -2219,6 +2325,105 @@ describe('PluginMarketService migration and defaultInstall', () => {
       expect(h.service.consumeRemovalNotice()).toBeNull();
     },
   );
+
+  it('lets an active purge override recovery for a falsely removed ledger record', async () => {
+    const notice = removal();
+    const item = summary({
+      scope: 'organization',
+      organizationId: notice.organizationId,
+      defaultInstall: true,
+    });
+    const h = harness([item], [notice]);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-market-purge-recovery-'));
+    roots.push(dir);
+    fs.writeFileSync(path.join(dir, 'ghost.json'), JSON.stringify(manifest()));
+    runtime.ghosts = [{ ...ghostEntry(notice.ghostId), dir }];
+    mockUninstallDropsGhost();
+    h.ledger.upsertInstallation(removalRecord({ manifestDigest: ghostManifestDigest(manifest()) }));
+    h.ledger.markRemoved(notice.ghostId, 'user-1');
+    const contentDigest = await installedGhostContentDigest(dir);
+    runtime.inspect.mockResolvedValue({
+      manifest: manifest(),
+      canonicalManifest: manifest(),
+      trust: {
+        level: 'unverified',
+        publisherSigned: false,
+        publisherVerified: false,
+        reviewed: false,
+      },
+      packageSha256: item.currentRelease.sha256,
+      contentDigest: contentDigest!,
+    });
+
+    const snapshot = await h.service.snapshot();
+
+    expect(runtime.uninstall).toHaveBeenCalledWith(notice.ghostId, {
+      skipMarketLedger: true,
+    });
+    expect(snapshot.items).toEqual([]);
+    expect(h.service.recoveryStatus()).toEqual({ state: 'none', proposal: null });
+    expect(h.ledger.installationForGhost(notice.ghostId)?.installed).toBe(false);
+    expect(h.ledger.isDefaultInstallSuppressed('user-1', notice.pluginId)).toBe(true);
+  });
+
+  it('finalizes purge without deleting files when full-content verification is offline', async () => {
+    const notice = removal();
+    const item = summary({
+      scope: 'organization',
+      organizationId: notice.organizationId,
+      defaultInstall: true,
+    });
+    const h = harness([item], [notice]);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-market-purge-offline-'));
+    roots.push(dir);
+    fs.writeFileSync(path.join(dir, 'ghost.json'), JSON.stringify(manifest()));
+    fs.writeFileSync(path.join(dir, 'main.js'), 'module.exports = "installed";');
+    runtime.ghosts = [{ ...ghostEntry(notice.ghostId), dir }];
+    h.ledger.upsertInstallation(removalRecord({ manifestDigest: ghostManifestDigest(manifest()) }));
+    h.ledger.markRemoved(notice.ghostId, 'user-1');
+    h.api.download.mockRejectedValueOnce(new Error('release temporarily offline'));
+
+    await h.service.snapshot();
+
+    const removedRecord = h.ledger.installationForGhost(notice.ghostId)!;
+    expect(runtime.uninstall).not.toHaveBeenCalled();
+    expect(fs.existsSync(path.join(dir, 'main.js'))).toBe(true);
+    expect(removedRecord.installed).toBe(false);
+    expect(h.recoveryStore.hasRemovalReceipt(removedRecord)).toBe(true);
+    expect(h.service.recoveryStatus()).toEqual({ state: 'none', proposal: null });
+  });
+
+  it('does not delete a same-manifest local replacement from a falsely removed record', async () => {
+    const notice = removal();
+    const h = harness([], [notice]);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-market-purge-replacement-'));
+    roots.push(dir);
+    fs.writeFileSync(path.join(dir, 'ghost.json'), JSON.stringify(manifest()));
+    fs.writeFileSync(path.join(dir, 'main.js'), 'module.exports = "local replacement";');
+    runtime.ghosts = [{ ...ghostEntry(notice.ghostId), dir }];
+    h.ledger.upsertInstallation(removalRecord({ manifestDigest: ghostManifestDigest(manifest()) }));
+    h.ledger.markRemoved(notice.ghostId, 'user-1');
+    runtime.inspect.mockResolvedValue({
+      manifest: manifest(),
+      canonicalManifest: manifest(),
+      trust: {
+        level: 'unverified',
+        publisherSigned: false,
+        publisherVerified: false,
+        reviewed: false,
+      },
+      packageSha256: 'a'.repeat(64),
+      contentDigest: 'f'.repeat(64),
+    });
+
+    await h.service.snapshot();
+
+    expect(runtime.uninstall).not.toHaveBeenCalled();
+    expect(fs.existsSync(path.join(dir, 'main.js'))).toBe(true);
+    expect(h.ledger.installationForGhost(notice.ghostId)?.installed).toBe(false);
+    expect(h.service.recoveryStatus()).toEqual({ state: 'none', proposal: null });
+    expect(h.service.consumeRemovalNotice()).toBeNull();
+  });
 
   it('skips a removal whose action is not purge without touching the ledger', async () => {
     // 协议层已滤掉未知 action;这里锁的是 service 兜底(验收点 6):万一有
@@ -2359,7 +2564,7 @@ describe('PluginMarketService migration and defaultInstall', () => {
     });
 
     expect(runtime.uninstall).toHaveBeenCalledTimes(2);
-    expect(h.ledger.installationForGhost('cindy-test')?.installed).toBe(true);
+    expect(h.ledger.installationForGhost('cindy-test')?.installed).toBe(false);
     expect(h.ledger.installationForGhost('cindy-second')?.installed).toBe(false);
     expect(h.service.consumeRemovalNotice()).toEqual({
       count: 1,
@@ -2977,6 +3182,394 @@ function recordForTest(
     ...overrides,
   };
 }
+
+describe('PluginMarketService v0.1.38 recovery', () => {
+  async function corruptedHarness(overrides: Partial<PluginMarketInstallationRecord> = {}) {
+    const item = summary({ defaultInstall: true });
+    const h = harness([item]);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-market-recovery-'));
+    roots.push(dir);
+    const rawManifest = manifest();
+    fs.writeFileSync(path.join(dir, 'ghost.json'), JSON.stringify(rawManifest));
+    fs.writeFileSync(path.join(dir, 'main.js'), 'module.exports = "installed";');
+    fs.writeFileSync(path.join(dir, '.disabled'), '');
+    runtime.ghosts = [{ manifest: rawManifest, dir, enabled: false }];
+    const original = recordForTest(item, {
+      manifestDigest: ghostManifestDigest(rawManifest),
+      ...overrides,
+    });
+    h.ledger.upsertInstallation(original);
+    h.ledger.markRemoved(item.ghostId, 'user-1');
+    return { ...h, item, dir, rawManifest, original };
+  }
+
+  it('discovers a candidate passively and restores it only after full-content confirmation', async () => {
+    const h = await corruptedHarness();
+    const before = h.ledger.read();
+
+    await h.service.snapshot();
+
+    expect(h.ledger.read()).toEqual(before);
+    const status = h.service.recoveryStatus();
+    expect(status).toMatchObject({
+      state: 'pending',
+      proposal: {
+        candidates: [
+          {
+            pluginId: h.item.id,
+            ghostId: h.item.ghostId,
+            name: 'Test Plugin',
+            sourceType: 'server',
+          },
+        ],
+      },
+    });
+
+    const contentDigest = await installedGhostContentDigest(h.dir);
+    expect(contentDigest).toMatch(/^[a-f0-9]{64}$/);
+    runtime.inspect.mockResolvedValue({
+      manifest: h.rawManifest,
+      canonicalManifest: h.rawManifest,
+      trust: {
+        level: 'unverified',
+        publisherSigned: false,
+        publisherVerified: false,
+        reviewed: false,
+      },
+      packageSha256: h.item.currentRelease.sha256,
+      contentDigest,
+    });
+
+    const result = await h.service.resolveRecovery(status.proposal!.proposalId, 'restore');
+
+    expect(result).toMatchObject({ restoredCount: 1, reviewCount: 0 });
+    expect(h.ledger.installationForGhost(h.item.ghostId)?.installed).toBe(true);
+    expect(h.ledger.isDefaultInstallSuppressed('user-1', h.item.id)).toBe(false);
+    expect(fs.existsSync(path.join(h.dir, '.disabled'))).toBe(true);
+    expect(h.service.consumeRecoveryNotice()).toEqual({
+      count: 1,
+      name: 'Test Plugin',
+    });
+  });
+
+  it('rejects candidate ids that are not part of the current opaque proposal', async () => {
+    const h = await corruptedHarness();
+    await h.service.snapshot();
+    const proposal = h.service.recoveryStatus().proposal!;
+
+    await expect(
+      h.service.resolveRecovery(proposal.proposalId, 'restore', ['f'.repeat(64)]),
+    ).rejects.toMatchObject({ code: 'PRECONDITION_FAILED' });
+    expect(h.ledger.installationForGhost(h.item.ghostId)?.installed).toBe(false);
+  });
+
+  it('lets a removal receipt written during verification win before the recovery CAS', async () => {
+    const h = await corruptedHarness();
+    await h.service.snapshot();
+    const proposal = h.service.recoveryStatus().proposal!;
+    const contentDigest = await installedGhostContentDigest(h.dir);
+    runtime.inspect.mockResolvedValue({
+      manifest: h.rawManifest,
+      canonicalManifest: h.rawManifest,
+      trust: {
+        level: 'unverified',
+        publisherSigned: false,
+        publisherVerified: false,
+        reviewed: false,
+      },
+      packageSha256: h.item.currentRelease.sha256,
+      contentDigest: contentDigest!,
+    });
+    h.api.download.mockImplementationOnce(async () => {
+      h.recoveryStore.recordRemoval(
+        h.ledger.installationForGhost(h.item.ghostId)!,
+        'user-uninstall',
+      );
+      return {
+        url: 'https://downloads.test.invalid/plugin.cindy',
+        expiresAt: '2099-01-01T00:00:00.000Z',
+        sha256: h.item.currentRelease.sha256,
+        sizeBytes: 42,
+      };
+    });
+
+    await expect(h.service.resolveRecovery(proposal.proposalId, 'restore')).rejects.toMatchObject({
+      code: 'PRECONDITION_FAILED',
+    });
+    expect(h.ledger.installationForGhost(h.item.ghostId)?.installed).toBe(false);
+    expect(h.ledger.isDefaultInstallSuppressed('user-1', h.item.id)).toBe(true);
+  });
+
+  it('rejects a newly authoritative server purge before downloading recovery content', async () => {
+    const h = await corruptedHarness();
+    await h.service.snapshot();
+    const proposal = h.service.recoveryStatus().proposal!;
+    h.api.download.mockClear();
+    h.api.listAll.mockResolvedValueOnce({
+      plugins: [h.item],
+      removals: [removal({ pluginId: h.item.id, ghostId: h.item.ghostId })],
+    });
+
+    await expect(h.service.resolveRecovery(proposal.proposalId, 'restore')).rejects.toMatchObject({
+      code: 'PRECONDITION_FAILED',
+    });
+    expect(h.api.download).not.toHaveBeenCalled();
+    expect(h.ledger.installationForGhost(h.item.ghostId)?.installed).toBe(false);
+  });
+
+  it('projects ready, review, and deferred candidates together', async () => {
+    const ready = summary({ defaultInstall: true });
+    const review = summary({
+      id: `c${'b'.repeat(24)}`,
+      ghostId: 'cindy-review',
+      name: 'Review Plugin',
+      defaultInstall: true,
+    });
+    const deferred = summary({
+      id: `c${'c'.repeat(24)}`,
+      ghostId: 'cindy-deferred',
+      name: 'Deferred Plugin',
+      defaultInstall: true,
+    });
+    const h = harness([ready, review, deferred]);
+    runtime.ghosts = [];
+    for (const [item, source, writeManifest] of [
+      [ready, 'market', true],
+      [review, 'legacy-adopted', true],
+      [deferred, 'market', false],
+    ] as const) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-market-recovery-groups-'));
+      roots.push(dir);
+      const rawManifest = manifest(item.ghostId);
+      if (writeManifest)
+        fs.writeFileSync(path.join(dir, 'ghost.json'), JSON.stringify(rawManifest));
+      fs.writeFileSync(path.join(dir, 'main.js'), 'module.exports = true;');
+      runtime.ghosts.push({ manifest: rawManifest, dir, enabled: false });
+      h.ledger.upsertInstallation(
+        recordForTest(item, { source, manifestDigest: ghostManifestDigest(rawManifest) }),
+      );
+      h.ledger.markRemoved(item.ghostId, 'user-1');
+    }
+
+    await h.service.snapshot();
+
+    expect(h.service.recoveryStatus()).toMatchObject({
+      state: 'pending',
+      proposal: {
+        counts: { ready: 1, review: 1, deferred: 1 },
+        candidates: [
+          { ghostId: ready.ghostId, readiness: 'ready' },
+          { ghostId: review.ghostId, readiness: 'review' },
+          { ghostId: deferred.ghostId, readiness: 'deferred' },
+        ],
+      },
+    });
+  });
+
+  it('bounds large recovery projections while keeping every non-empty class visible', async () => {
+    const items = Array.from({ length: 51 }, (_, index) =>
+      summary({
+        id: `c${index.toString(36).padStart(24, 'a')}`,
+        ghostId: `cindy-recovery-${index}`,
+        name: `Recovery ${index.toString().padStart(2, '0')}`,
+        defaultInstall: true,
+      }),
+    );
+    const h = harness(items);
+    runtime.ghosts = [];
+    for (const [index, item] of items.entries()) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cindy-market-recovery-many-'));
+      roots.push(dir);
+      const rawManifest = manifest(item.ghostId);
+      if (index !== 49) fs.writeFileSync(path.join(dir, 'ghost.json'), JSON.stringify(rawManifest));
+      fs.writeFileSync(path.join(dir, 'main.js'), 'module.exports = true;');
+      runtime.ghosts.push({ manifest: rawManifest, dir, enabled: false });
+      h.ledger.upsertInstallation(
+        recordForTest(item, {
+          source: index === 50 ? 'legacy-adopted' : 'market',
+          manifestDigest: ghostManifestDigest(rawManifest),
+        }),
+      );
+      h.ledger.markRemoved(item.ghostId, 'user-1');
+    }
+
+    await h.service.snapshot();
+
+    const proposal = h.service.recoveryStatus().proposal!;
+    expect(proposal).toMatchObject({
+      totalCount: 51,
+      truncated: true,
+      counts: { ready: 49, review: 1, deferred: 1 },
+    });
+    expect(proposal.candidates).toHaveLength(50);
+    expect(new Set(proposal.candidates.map((candidate) => candidate.readiness))).toEqual(
+      new Set(['ready', 'review', 'deferred']),
+    );
+  });
+
+  it('reports a committed recovery when its companion decision receipt cannot be written', async () => {
+    const h = await corruptedHarness();
+    await h.service.snapshot();
+    const proposal = h.service.recoveryStatus().proposal!;
+    const contentDigest = await installedGhostContentDigest(h.dir);
+    runtime.inspect.mockResolvedValue({
+      manifest: h.rawManifest,
+      canonicalManifest: h.rawManifest,
+      trust: {
+        level: 'unverified',
+        publisherSigned: false,
+        publisherVerified: false,
+        reviewed: false,
+      },
+      packageSha256: h.item.currentRelease.sha256,
+      contentDigest: contentDigest!,
+    });
+    vi.spyOn(h.recoveryStore, 'recordDecision').mockImplementationOnce(() => {
+      throw new Error('decision receipt locked');
+    });
+
+    const result = await h.service.resolveRecovery(proposal.proposalId, 'restore');
+
+    expect(result).toMatchObject({ restoredCount: 1, reviewCount: 0 });
+    expect(h.ledger.installationForGhost(h.item.ghostId)?.installed).toBe(true);
+  });
+
+  it('never reclaims the same manifest when executable content differs', async () => {
+    const h = await corruptedHarness();
+    await h.service.snapshot();
+    const proposal = h.service.recoveryStatus().proposal!;
+    runtime.inspect.mockResolvedValue({
+      manifest: h.rawManifest,
+      canonicalManifest: h.rawManifest,
+      trust: {
+        level: 'unverified',
+        publisherSigned: false,
+        publisherVerified: false,
+        reviewed: false,
+      },
+      packageSha256: h.item.currentRelease.sha256,
+      contentDigest: 'f'.repeat(64),
+    });
+
+    const result = await h.service.resolveRecovery(proposal.proposalId, 'restore');
+
+    expect(result).toMatchObject({ restoredCount: 0, reviewCount: 1 });
+    expect(result.status.state).toBe('review');
+    expect(h.ledger.installationForGhost(h.item.ghostId)?.installed).toBe(false);
+    expect(h.ledger.isDefaultInstallSuppressed('user-1', h.item.id)).toBe(true);
+
+    await h.service.resolveRecovery(result.status.proposal!.proposalId, 'keep');
+    expect(h.service.recoveryStatus()).toMatchObject({
+      state: 'review',
+      proposal: {
+        notificationMuted: true,
+        candidates: [{ reason: 'content-mismatch' }],
+      },
+    });
+    expect(h.service.hasPendingRecovery()).toBe(false);
+  });
+
+  it('defers a transient source failure without permanently classifying it as a mismatch', async () => {
+    const h = await corruptedHarness();
+    await h.service.snapshot();
+    const proposal = h.service.recoveryStatus().proposal!;
+    const candidateRecord = h.ledger.installationForGhost(h.item.ghostId)!;
+    h.api.download.mockRejectedValueOnce(new Error('temporarily offline'));
+
+    const result = await h.service.resolveRecovery(proposal.proposalId, 'restore');
+
+    expect(result).toMatchObject({
+      restoredCount: 0,
+      reviewCount: 0,
+      status: { state: 'deferred' },
+    });
+    expect(h.ledger.installationForGhost(h.item.ghostId)?.installed).toBe(false);
+    expect(h.recoveryStore.decisionFor(candidateRecord)).toBeNull();
+
+    await h.service.snapshot();
+    expect(h.service.recoveryStatus().state).toBe('pending');
+  });
+
+  it('classifies an unavailable server catalog as deferred and allows reminder-only mute', async () => {
+    const h = await corruptedHarness();
+    h.api.listAll.mockRejectedValueOnce(new Error('catalog temporarily offline'));
+
+    await h.service.snapshot();
+
+    const status = h.service.recoveryStatus();
+    expect(status).toMatchObject({
+      state: 'deferred',
+      proposal: { candidates: [{ ghostId: h.item.ghostId }] },
+    });
+    await expect(
+      h.service.resolveRecovery(status.proposal!.proposalId, 'keep'),
+    ).resolves.toMatchObject({ status: { proposal: { notificationMuted: true } } });
+    expect(h.recoveryStore.decisionFor(h.ledger.installationForGhost(h.item.ghostId)!)).toBeNull();
+    expect(h.recoveryStore.isNoticeMuted(h.ledger.installationForGhost(h.item.ghostId)!)).toBe(
+      true,
+    );
+    expect(h.service.recoveryStatus().proposal?.candidates[0]?.ghostId).toBe(h.item.ghostId);
+  });
+
+  it('defers a transient package inspection I/O error without persisting review', async () => {
+    const h = await corruptedHarness();
+    await h.service.snapshot();
+    const proposal = h.service.recoveryStatus().proposal!;
+    const candidateRecord = h.ledger.installationForGhost(h.item.ghostId)!;
+    runtime.inspect.mockResolvedValue({
+      rejection: { code: 'io', reason: 'package temporarily locked' },
+    });
+
+    const result = await h.service.resolveRecovery(proposal.proposalId, 'restore');
+
+    expect(result).toMatchObject({
+      restoredCount: 0,
+      reviewCount: 0,
+      status: { state: 'deferred' },
+    });
+    expect(h.recoveryStore.decisionFor(candidateRecord)).toBeNull();
+    expect(h.ledger.installationForGhost(h.item.ghostId)?.installed).toBe(false);
+  });
+
+  it('does not prompt for an explicit uninstall receipt even if a package reappears', async () => {
+    const h = await corruptedHarness();
+    h.recoveryStore.recordRemoval(h.ledger.installationForGhost(h.item.ghostId)!, 'user-uninstall');
+
+    await h.service.snapshot();
+
+    expect(h.service.recoveryStatus()).toEqual({ state: 'none', proposal: null });
+    expect(h.ledger.installationForGhost(h.item.ghostId)?.installed).toBe(false);
+  });
+
+  it('surfaces legacy-adopted records for manual review without restoring them', async () => {
+    const h = await corruptedHarness({
+      source: 'legacy-adopted',
+      releaseId: 'legacy-unresolved:1.0.0',
+      sha256: 'legacy-unverified',
+    });
+
+    await h.service.snapshot();
+
+    expect(h.service.recoveryStatus()).toMatchObject({
+      state: 'review',
+      proposal: { candidates: [{ sourceType: 'legacy' }] },
+    });
+    expect(runtime.inspect).not.toHaveBeenCalled();
+    expect(h.ledger.installationForGhost(h.item.ghostId)?.installed).toBe(false);
+  });
+
+  it('rejects a proposal after the active owner changes', async () => {
+    const h = await corruptedHarness();
+    await h.service.snapshot();
+    const proposalId = h.service.recoveryStatus().proposal!.proposalId;
+    runtime.session = { mode: 'cloud', dataOwnerId: 'user-2', generation: 2 };
+
+    await expect(h.service.resolveRecovery(proposalId, 'restore')).rejects.toMatchObject({
+      code: 'PRECONDITION_FAILED',
+    });
+    expect(h.ledger.installationForGhost(h.item.ghostId)?.installed).toBe(false);
+  });
+});
 
 describe('market detail 响应身份绑定', () => {
   it('detail 自报的 id/ghostId 与请求不一致 → 拒,不把 A 的确认导向 B 的内容', async () => {

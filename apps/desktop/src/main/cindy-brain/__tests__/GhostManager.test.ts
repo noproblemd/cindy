@@ -12,6 +12,7 @@ import {
   type InstalledGhost,
 } from '../../../shared/ghost';
 import { CINDY_OFFICIAL_GHOST_TRUST, GhostManager, readLegacyGhostApprovalProjection } from '../GhostManager';
+import { installedGhostContentDigest } from '../ghostPackageContentDigest';
 import { hashApprovedSkillContent } from '../ghostInstallReceipt';
 import { runGhostSnapshotWorkerRequest } from '../ghostSnapshotWorkerProcess';
 
@@ -2651,6 +2652,22 @@ describe('GhostManager · install', () => {
     expect(onChanged.mock.calls[0][0].map((c: InstalledGhost) => c.manifest.id)).toEqual(['hello']);
   });
 
+  it('uses the same full-content digest for an inspected archive and its installed directory', async () => {
+    const cindy = await makeCindy('digest.cindy', goodManifest(), {
+      'main.js': 'module.exports = true;',
+      'assets/readme.txt': 'same bytes',
+    });
+    const inspected = await manager.inspect(cindy, { includeContentDigest: true });
+    expect(inspected).not.toHaveProperty('rejection');
+    const result = await manager.install(cindy, { initiallyEnabled: false });
+    expect(result).not.toHaveProperty('rejection');
+    const installed = result as { ghost: InstalledGhost };
+
+    expect(await installedGhostContentDigest(installed.ghost.dir)).toBe(
+      (inspected as { contentDigest: string }).contentDigest,
+    );
+  });
+
   it('returns the quarantined projection when install journal cleanup fails', async () => {
     const store = (
       manager as unknown as {
@@ -2699,7 +2716,10 @@ describe('GhostManager · install', () => {
     const local = await makeCindy('github-incomplete-receipt.cindy', goodManifest('cindy-github'));
     await manager.install(local, { trustOverride: 'cindy-official' });
     const metadataPath = path.join(rootDir, 'cindy-github', '.cindy-trust.json');
-    const metadata = JSON.parse(await fs.promises.readFile(metadataPath, 'utf8')) as Record<string, unknown>;
+    const metadata = JSON.parse(await fs.promises.readFile(metadataPath, 'utf8')) as Record<
+      string,
+      unknown
+    >;
     delete metadata.publisherName;
     await fs.promises.writeFile(metadataPath, `${JSON.stringify(metadata)}\n`);
 
@@ -2708,7 +2728,7 @@ describe('GhostManager · install', () => {
 
   it('@ 资源入口必须命中主机安装 receipt，旧安装元数据不会在升级后自动扩权', async () => {
     const cindy = await makeCindy('at-resource.cindy', atResourceManifest());
-    const installed = await manager.install(cindy);
+    await manager.install(cindy);
 
     const metadataPath = path.join(rootDir, 'hello', '.cindy-trust.json');
     const metadata = JSON.parse(await fs.promises.readFile(metadataPath, 'utf8')) as Record<

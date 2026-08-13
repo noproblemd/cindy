@@ -419,6 +419,10 @@ const fanOutPluginRemovalNoticeAvailable = createIpcFanOut(
 const fanOutPluginUpgradeNoticeAvailable = createIpcFanOut(
   'plugin-market:upgrade-notice-available',
 );
+const fanOutPluginRecoveryAvailable = createIpcFanOut('plugin-market:recovery-available');
+const fanOutPluginRecoveryNoticeAvailable = createIpcFanOut(
+  'plugin-market:recovery-notice-available',
+);
 const fanOutPluginMarketPackagePermissionReview = createIpcFanOut(
   'plugin-market:package-permission-review',
 );
@@ -1285,6 +1289,19 @@ contextBridge.exposeInMainWorld('electronAPI', {
       import('../shared/pluginMarket').PluginUpgradeUserNotice | null
     > => ipcRenderer.invoke('plugin-market:consume-upgrade-notice'),
     onUpgradeNoticeAvailable: fanOutPluginUpgradeNoticeAvailable,
+    recoveryStatus: (): Promise<import('../shared/pluginMarket').PluginRecoveryStatus> =>
+      ipcRenderer.invoke('plugin-market:recovery-status'),
+    resolveRecovery: (
+      proposalId: string,
+      decision: import('../shared/pluginMarket').PluginRecoveryDecision,
+      candidateIds?: string[],
+    ): Promise<import('../shared/pluginMarket').PluginRecoveryResolution> =>
+      ipcRenderer.invoke('plugin-market:resolve-recovery', { proposalId, decision, candidateIds }),
+    onRecoveryAvailable: fanOutPluginRecoveryAvailable,
+    consumeRecoveryNotice: (): Promise<
+      import('../shared/pluginMarket').PluginRecoveryUserNotice | null
+    > => ipcRenderer.invoke('plugin-market:consume-recovery-notice'),
+    onRecoveryNoticeAvailable: fanOutPluginRecoveryNoticeAvailable,
     listSources: (): Promise<import('../shared/pluginMarket').MarketSourceSummary[]> =>
       ipcRenderer.invoke('plugin-market:list-sources'),
     pickLocalSource: (

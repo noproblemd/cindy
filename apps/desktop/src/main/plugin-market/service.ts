@@ -35,6 +35,11 @@ import type {
   PluginMarketLocalIconRequest,
   PluginMarketLocalIconResult,
   PluginMarketPackageReviewFacts,
+  PluginRecoveryCandidate,
+  PluginRecoveryDecision,
+  PluginRecoveryResolution,
+  PluginRecoveryStatus,
+  PluginRecoveryUserNotice,
   PluginMarketSnapshot,
   PluginRemovalUserNotice,
   PluginUpgradePermissionNotice,
@@ -77,6 +82,10 @@ import {
 import { readInstalledGhostManifest } from '../installedGhostManifest.js';
 import { withGhostInstallLock } from '../cindy-brain/ghostInstallLock.js';
 import { GhostPackagePermissionReviewRequiredError } from '../cindy-brain/packagePermissionReview.js';
+import {
+  installedGhostContentDigest,
+  packableGhostSourceContentDigest,
+} from '../cindy-brain/ghostPackageContentDigest.js';
 import { PluginMarketApi } from './api.js';
 import { downloadVerifiedPlugin } from './download.js';
 import { installCustomMarketPlugin } from './install.js';
@@ -89,6 +98,13 @@ import type { DiscoveredMarketPlugin } from './sources/discover.js';
 import { checkGitPreflight, type GitPreflightResult } from './sources/preflight.js';
 import { MarketSourceManager } from './sources/index.js';
 import { MarketSourceStore } from './sources/store.js';
+import {
+  PluginRecoveryStore,
+  pluginInstallationKey,
+  pluginRecoveryCandidateKey,
+  type PluginRecoveryDecisionRecord,
+  type PluginRemovalIntent,
+} from './recoveryStore.js';
 
 const log = createLogger('plugin-market');
 
@@ -251,12 +267,76 @@ function legacyRecordFrom(
   };
 }
 
+/**
+ * Builds a provisional market record for a ledgerless legacy install. The
+ * caller must prove the complete installed directory matches this exact
+ * release before persisting the record; identity and manifest alone are not
+ * provenance.
+ */
+function provisionalLegacyPurgeRecord(
+  plugin: VisiblePluginSummary,
+  removal: PluginRemovalNotice,
+  ghost: InstalledGhost,
+): PluginMarketInstallationRecord | null {
+  if (
+    removal.action !== 'purge' ||
+    plugin.id !== removal.pluginId ||
+    plugin.ghostId !== removal.ghostId ||
+    plugin.scope !== 'organization' ||
+    plugin.organizationId !== removal.organizationId ||
+    ghost.manifest.id !== plugin.ghostId ||
+    ghost.manifest.version !== plugin.currentRelease.version
+  ) {
+    return null;
+  }
+  const rawManifest = installedGhostRawManifest(ghost.dir);
+  if (
+    !rawManifest ||
+    rawManifest.id !== plugin.ghostId ||
+    rawManifest.version !== plugin.currentRelease.version
+  ) {
+    return null;
+  }
+  return {
+    pluginId: plugin.id,
+    ghostId: plugin.ghostId,
+    releaseId: plugin.currentRelease.id,
+    version: plugin.currentRelease.version,
+    sha256: plugin.currentRelease.sha256,
+    scope: plugin.scope,
+    organizationId: plugin.organizationId,
+    source: 'market',
+    // Persist fail-closed before physical cleanup: if the process exits after
+    // this record is written, the next purge attempt must verify full content
+    // again instead of treating provenance as committed.
+    installed: false,
+    updatedAt: new Date().toISOString(),
+    manifestDigest: ghostManifestDigest(rawManifest),
+  };
+}
+
 function ghostIdCounts(plugins: readonly VisiblePluginSummary[]): Map<string, number> {
   const counts = new Map<string, number>();
   for (const plugin of plugins) {
     counts.set(plugin.ghostId, (counts.get(plugin.ghostId) ?? 0) + 1);
   }
   return counts;
+}
+
+function activePurgeKeys(removals: readonly PluginRemovalNotice[]): Set<string> {
+  return new Set(
+    removals
+      .filter((removal) => removal.action === 'purge')
+      .map((removal) => `${removal.pluginId}\0${removal.ghostId}`),
+  );
+}
+
+function withoutActivePurges(
+  plugins: readonly VisiblePluginSummary[],
+  removals: readonly PluginRemovalNotice[],
+): VisiblePluginSummary[] {
+  const purges = activePurgeKeys(removals);
+  return plugins.filter((plugin) => !purges.has(`${plugin.id}\0${plugin.ghostId}`));
 }
 
 function manifestSupportsCurrentCindy(manifest: GhostManifest): boolean {
@@ -272,6 +352,10 @@ interface CustomMarketEntry {
 
 interface CustomMarketDiscovery {
   entries: CustomMarketEntry[];
+  /** A failed/partially unreadable source cannot prove that a recorded item disappeared. */
+  indeterminateSourceKeys: ReadonlySet<string>;
+  /** False when even enumerating the configured sources failed. */
+  complete: boolean;
   unavailableSourceNames: string[];
 }
 
@@ -279,6 +363,7 @@ interface CustomMarketDiscoveryProgress {
   entries: CustomMarketEntry[];
   settledSourceNames: Set<string>;
   unavailableSourceNames: Set<string>;
+  indeterminateSourceKeys: Set<string>;
 }
 
 export interface PluginMarketSnapshotOptions {
@@ -474,6 +559,68 @@ interface LocalInstallSnapshot {
   rawDigestByGhostId: ReadonlyMap<string, string | null>;
 }
 
+interface RecoveryCandidateInternal {
+  key: string;
+  record: PluginMarketInstallationRecord;
+  display: PluginRecoveryCandidate;
+  decision: PluginRecoveryDecisionRecord | null;
+  noticeMuted: boolean;
+}
+
+interface RecoveryProjection {
+  status: PluginRecoveryStatus;
+  candidates: readonly RecoveryCandidateInternal[];
+}
+
+interface RecoveryVerification {
+  state: 'match' | 'mismatch' | 'deferred';
+  installedDigest?: string;
+  sourceDigest?: string;
+}
+type RecoveryCandidateResolution = 'restored' | 'review' | 'deferred';
+
+const NO_PLUGIN_RECOVERY: PluginRecoveryStatus = {
+  state: 'none',
+  proposal: null,
+};
+const MAX_RECOVERY_CANDIDATES = 50;
+
+function recoveryOwnerKey(owner: ActiveAppSession): string {
+  return `${owner.mode}:${owner.dataOwnerId}`;
+}
+
+function recoverySourceType(
+  source: PluginMarketInstallationRecord['source'],
+): PluginRecoveryCandidate['sourceType'] {
+  if (source === 'legacy-adopted') return 'legacy';
+  if (source === 'git-market' || source === 'local-market') return source;
+  return 'server';
+}
+
+function recoveryProposalId(
+  owner: ActiveAppSession,
+  state: 'pending' | 'review' | 'deferred',
+  candidates: readonly RecoveryCandidateInternal[],
+): string {
+  return crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify([
+        owner.mode,
+        owner.dataOwnerId,
+        state,
+        candidates
+          .map((candidate) => [
+            candidate.key,
+            candidate.display.readiness,
+            candidate.display.reason,
+          ])
+          .sort(),
+      ]),
+    )
+    .digest('hex');
+}
+
 /**
  * 清理通告 pending 汇总的 owner 隔离键。**故意不含 generation**：同一 owner
  * 重新登录（换代）后，未消费的通知仍应展示，不随会话代际作废。
@@ -495,6 +642,8 @@ export class PluginMarketService {
   private ledgerMutation: Promise<void> = Promise.resolve();
   private readonly pendingRemovalNotices = new Map<string, PluginRemovalUserNotice>();
   private readonly pendingUpgradeNotices = new Map<string, PluginUpgradeUserNotice>();
+  private readonly recoveryProjections = new Map<string, RecoveryProjection>();
+  private readonly pendingRecoveryNotices = new Map<string, PluginRecoveryUserNotice>();
   /**
    * Renderer 把 customIconKey 当不可变缓存 generation。每次重新投影市场都换代，
    * 使低精度文件系统上的同长度、同 stat 原地改写也会在刷新后重新按需读取。
@@ -510,6 +659,9 @@ export class PluginMarketService {
     ),
     private readonly sourceStore = new MarketSourceStore(() =>
       ownerScopedUserDataPath('plugin-market', 'sources.v1.json'),
+    ),
+    private readonly recoveryStore = new PluginRecoveryStore(() =>
+      ownerScopedUserDataPath('plugin-market', 'ledger.v1.json'),
     ),
   ) {}
 
@@ -548,6 +700,8 @@ export class PluginMarketService {
     if (!getClientEndpoint('pluginApiBaseUrl')) {
       const customDiscovery = await customDiscoveryPromise;
       requireSameMarketOwner(owner);
+      const ledger = this.ledgerForOwner(owner);
+      await this.refreshRecoveryProjection([], customDiscovery, owner, ledger, false);
       return {
         items: this.projectCustomItems(customDiscovery.entries),
         unavailableReason: customSourceNames.length > 0 ? null : 'not-configured',
@@ -560,10 +714,7 @@ export class PluginMarketService {
     let customDiscovery: CustomMarketDiscovery;
     try {
       // 官方目录与自定义发现并行；单个本地/网络盘来源卡顿不会串行拖住官方请求。
-      const [catalog, discovered] = await Promise.all([
-        this.api.listAll(),
-        customDiscoveryPromise,
-      ]);
+      const [catalog, discovered] = await Promise.all([this.api.listAll(), customDiscoveryPromise]);
       plugins = visiblePluginsForOwner(owner, catalog.plugins);
       removals = catalog.removals;
       customDiscovery = discovered;
@@ -575,6 +726,8 @@ export class PluginMarketService {
       // listAll 失败(常因切号)时,不能把按旧账号发现的自定义项返回给当前会话。
       customDiscovery = await customDiscoveryPromise;
       requireSameMarketOwner(owner);
+      const ledger = this.ledgerForOwner(owner);
+      await this.refreshRecoveryProjection([], customDiscovery, owner, ledger, false);
       return {
         items: this.projectCustomItems(customDiscovery.entries),
         unavailableReason: error instanceof Error ? error.message : String(error),
@@ -585,12 +738,17 @@ export class PluginMarketService {
 
     requireSameMarketOwner(owner);
     const ledger = this.ledgerForOwner(owner);
-    await this.adoptLegacyInstallations(plugins, ledger, owner);
+    const availablePlugins = withoutActivePurges(plugins, removals);
+    // A purge is an explicit server decision and wins over recovery/default
+    // installation even if a stale catalog response still lists the Plugin.
+    await this.applyServerRemovals(removals, plugins, owner, ledger);
+    await this.ledgerMutation;
+    await this.adoptLegacyInstallations(availablePlugins, ledger, owner);
     await this.backfillOfficialCindyGithubTrust(ledger, owner);
+    await this.refreshRecoveryProjection(availablePlugins, customDiscovery, owner, ledger, true);
     // A snapshot is passive discovery: an empty runtime list can be caused by
     // startup, an owner transition, or a transient filesystem view. Only an
     // explicit uninstall may turn that absence into installed=false/opt-out.
-    await this.applyServerRemovals(removals, owner, ledger);
     // Explicit uninstall completion is allowed to finish its physical removal
     // before its ledger write. Wait for queued ledger mutations before deciding
     // whether a default plugin should be installed again.
@@ -598,13 +756,13 @@ export class PluginMarketService {
     const reconcileDefaults = async () => {
       // 自定义来源只影响自己的目录发现；暂时不可读的来源不能阻塞官方默认安装。
       // 已经落地的同 id 插件仍由 applyDefaultInstalls → installDetail 的本地事实检查保护。
-      await this.applyDefaultInstalls(plugins, owner, ledger);
-      await this.applyDefaultUpgrades(plugins, owner, ledger);
+      await this.applyDefaultInstalls(availablePlugins, owner, ledger);
+      await this.applyDefaultUpgrades(availablePlugins, owner, ledger);
     };
     if (!options.deferDefaultReconciliation) await reconcileDefaults();
     requireSameMarketOwner(owner);
     const local = this.localInstallSnapshot(ledger);
-    const serverItems = plugins.map((plugin) => this.toItem(plugin, local));
+    const serverItems = availablePlugins.map((plugin) => this.toItem(plugin, local));
     const items = [...serverItems, ...this.projectCustomItems(customDiscovery.entries, local)];
     // 聚合完成、返回 Renderer 前最后校验:账号在任一 await 间隙漂移则拒绝,
     // 不把按旧账号解析的自定义项/账本状态发给当前会话。
@@ -660,6 +818,225 @@ export class PluginMarketService {
     } catch {
       return false;
     }
+  }
+
+  recoveryStatus(): PluginRecoveryStatus {
+    const owner = captureMarketOwner();
+    return this.recoveryProjections.get(recoveryOwnerKey(owner))?.status ?? NO_PLUGIN_RECOVERY;
+  }
+
+  hasPendingRecovery(): boolean {
+    try {
+      const projection = this.recoveryProjections.get(recoveryOwnerKey(captureMarketOwner()));
+      return Boolean(projection?.status.proposal && !projection.status.proposal.notificationMuted);
+    } catch {
+      return false;
+    }
+  }
+
+  consumeRecoveryNotice(): PluginRecoveryUserNotice | null {
+    const key = recoveryOwnerKey(captureMarketOwner());
+    const notice = this.pendingRecoveryNotices.get(key) ?? null;
+    if (notice) this.pendingRecoveryNotices.delete(key);
+    return notice;
+  }
+
+  hasPendingRecoveryNotice(): boolean {
+    try {
+      return this.pendingRecoveryNotices.has(recoveryOwnerKey(captureMarketOwner()));
+    } catch {
+      return false;
+    }
+  }
+
+  async resolveRecovery(
+    proposalId: string,
+    decision: PluginRecoveryDecision,
+    candidateIds?: readonly string[],
+  ): Promise<PluginRecoveryResolution> {
+    const owner = captureMarketOwner();
+    const key = recoveryOwnerKey(owner);
+    const projection = this.recoveryProjections.get(key);
+    if (!projection?.status.proposal || projection.status.proposal.proposalId !== proposalId) {
+      throwIpcError('PRECONDITION_FAILED', 'Plugin recovery proposal changed');
+    }
+    const ledger = this.ledgerForOwner(owner);
+    const store = this.recoveryStoreForOwner(owner);
+    const installSubject = defaultInstallSubject(owner);
+    const visibleCandidateIds = new Set(
+      projection.status.proposal.candidates.map((candidate) => candidate.candidateId),
+    );
+    const requestedIds =
+      candidateIds ??
+      (decision === 'restore'
+        ? projection.candidates
+            .filter((candidate) => candidate.display.readiness === 'ready')
+            .map((candidate) => candidate.key)
+        : projection.candidates.map((candidate) => candidate.key));
+    const requested = new Set(requestedIds);
+    const candidates = projection.candidates.filter((candidate) => requested.has(candidate.key));
+    if (
+      requested.size === 0 ||
+      candidates.length !== requested.size ||
+      (candidateIds !== undefined && candidateIds.some((id) => !visibleCandidateIds.has(id)))
+    ) {
+      throwIpcError('PRECONDITION_FAILED', 'Plugin recovery candidates changed');
+    }
+
+    if (decision === 'keep') {
+      requireSameMarketOwner(owner);
+      store.recordDecisions(
+        candidates.map((candidate) => candidate.record),
+        'keep',
+      );
+      await this.snapshot();
+      return {
+        status: this.recoveryProjections.get(key)?.status ?? NO_PLUGIN_RECOVERY,
+        restoredCount: 0,
+        reviewCount: 0,
+      };
+    }
+    if (candidates.some((candidate) => candidate.display.readiness !== 'ready')) {
+      throwIpcError('PRECONDITION_FAILED', 'Plugin recovery requires review');
+    }
+
+    let restoredCount = 0;
+    let reviewCount = 0;
+    let deferredCount = 0;
+    const restoredNames: string[] = [];
+    for (const candidate of candidates) {
+      try {
+        const outcome = await this.withMutation(candidate.record.pluginId, async () => {
+          const verifyAndRestore = () =>
+            withGhostInstallLock(
+              candidate.record.ghostId,
+              async (): Promise<RecoveryCandidateResolution> => {
+                requireSameMarketOwner(owner);
+                const current = ledger.installationForGhost(candidate.record.ghostId);
+                if (
+                  !current ||
+                  pluginRecoveryCandidateKey(current) !== candidate.key ||
+                  current.installed ||
+                  !ledger.isDefaultInstallSuppressed(installSubject, current.pluginId)
+                ) {
+                  throwIpcError('PRECONDITION_FAILED', 'Plugin recovery candidate changed');
+                }
+                const installed = getGhostManager()
+                  .list()
+                  .find((ghost) => ghost.manifest.id === current.ghostId);
+                if (!installed) return 'deferred';
+                if (current.source === 'market') {
+                  const sourceState = await this.verifyOfficialRecoverySource(current, owner);
+                  if (sourceState === 'mismatch') {
+                    store.recordDecision(current, 'review');
+                    return 'review';
+                  }
+                }
+                const verification = await this.verifyRecoveryContent(current, installed, owner);
+                requireSameMarketOwner(owner);
+                if (verification.state === 'deferred') return 'deferred';
+                if (verification.state === 'mismatch') {
+                  store.recordDecision(current, 'review');
+                  return 'review';
+                }
+                return this.withCapturedLedgerMutation(ledger, async () => {
+                  requireSameMarketOwner(owner);
+                  const latest = ledger.installationForGhost(current.ghostId);
+                  if (
+                    !latest ||
+                    pluginRecoveryCandidateKey(latest) !== candidate.key ||
+                    latest.installed ||
+                    !ledger.isDefaultInstallSuppressed(installSubject, latest.pluginId) ||
+                    store.hasRemovalReceipt(latest)
+                  ) {
+                    throwIpcError('PRECONDITION_FAILED', 'Plugin recovery candidate changed');
+                  }
+                  const latestInstalled = getGhostManager()
+                    .list()
+                    .find((ghost) => ghost.manifest.id === latest.ghostId);
+                  if (!latestInstalled || latestInstalled.dir !== installed.dir) return 'deferred';
+                  const finalDigest = await installedGhostContentDigest(latestInstalled.dir);
+                  requireSameMarketOwner(owner);
+                  if (!finalDigest || finalDigest !== verification.installedDigest) {
+                    store.recordDecision(latest, 'review');
+                    return 'review';
+                  }
+                  const finalRecord = ledger.installationForGhost(latest.ghostId);
+                  if (
+                    !finalRecord ||
+                    pluginRecoveryCandidateKey(finalRecord) !== candidate.key ||
+                    finalRecord.installed ||
+                    !ledger.isDefaultInstallSuppressed(installSubject, finalRecord.pluginId) ||
+                    store.hasRemovalReceipt(finalRecord)
+                  ) {
+                    throwIpcError('PRECONDITION_FAILED', 'Plugin recovery candidate changed');
+                  }
+                  const changed = ledger.recoverInstallation(finalRecord, installSubject);
+                  if (!changed) {
+                    throwIpcError('PRECONDITION_FAILED', 'Plugin recovery candidate changed');
+                  }
+                  if (verification.sourceDigest) {
+                    try {
+                      store.recordSourceContentDigest(finalRecord, verification.sourceDigest);
+                    } catch (error) {
+                      log.warn('plugin recovery evidence cache write failed', {
+                        pluginId: finalRecord.pluginId,
+                        error: error instanceof Error ? error.message : String(error),
+                      });
+                    }
+                  }
+                  this.recordRecoveryDecisionBestEffort(store, finalRecord, 'restored');
+                  return 'restored' as const;
+                });
+              },
+            );
+          return candidate.record.source === 'git-market' ||
+            candidate.record.source === 'local-market'
+            ? this.withMutation(SOURCE_MUTATION_KEY, verifyAndRestore)
+            : verifyAndRestore();
+        });
+        if (outcome === 'restored') {
+          restoredCount += 1;
+          restoredNames.push(candidate.display.name);
+        } else if (outcome === 'review') {
+          reviewCount += 1;
+        } else {
+          deferredCount += 1;
+        }
+      } catch (error) {
+        if (isIpcError(error) && error.code === 'PRECONDITION_FAILED') throw error;
+        deferredCount += 1;
+        log.warn('plugin recovery verification deferred', {
+          pluginId: candidate.record.pluginId,
+          ghostId: candidate.record.ghostId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+
+    if (restoredCount > 0) {
+      const existing = this.pendingRecoveryNotices.get(key);
+      const count = (existing?.count ?? 0) + restoredCount;
+      this.pendingRecoveryNotices.set(key, {
+        count,
+        name: count === 1 ? (restoredNames[0] ?? null) : null,
+      });
+    }
+    await this.snapshot();
+    if (deferredCount > 0) {
+      const refreshed = this.recoveryProjections.get(key);
+      if (refreshed?.status.proposal && refreshed.candidates.length > 0) {
+        this.recoveryProjections.set(key, {
+          status: { state: 'deferred', proposal: refreshed.status.proposal },
+          candidates: refreshed.candidates,
+        });
+      }
+    }
+    return {
+      status: this.recoveryProjections.get(key)?.status ?? NO_PLUGIN_RECOVERY,
+      restoredCount,
+      reviewCount,
+    };
   }
 
   async detail(pluginId: string): Promise<PluginMarketDetail> {
@@ -944,6 +1321,7 @@ export class PluginMarketService {
     }
     const owner = captureMarketOwner();
     const ledger = this.ledgerForOwner(owner);
+    const recoveryStore = this.recoveryStoreForOwner(owner);
     return this.withMutation(pluginId, async () => {
       requireSameMarketOwner(owner);
       const data = ledger.read();
@@ -964,6 +1342,10 @@ export class PluginMarketService {
       try {
         await this.withCapturedLedgerMutation(ledger, () => {
           ledger.markRemoved(record.ghostId, installSubject);
+          const removed = ledger.installationForGhost(record.ghostId);
+          if (removed) {
+            this.recordRecoveryRemovalBestEffort(recoveryStore, removed, 'user-uninstall');
+          }
         });
       } catch (error) {
         log.warn('market uninstall ledger reconciliation deferred', {
@@ -987,12 +1369,17 @@ export class PluginMarketService {
       return null;
     }
     const ledger = this.ledgerForOwner(owner);
+    const recoveryStore = this.recoveryStoreForOwner(owner);
     const record = ledger.installationForGhost(ghostId);
     if (!record?.installed) return null;
     const installSubject = defaultInstallSubject(owner);
     return async () => {
       await this.withCapturedLedgerMutation(ledger, () => {
         ledger.markRemoved(ghostId, installSubject);
+        const removed = ledger.installationForGhost(ghostId);
+        if (removed) {
+          this.recordRecoveryRemovalBestEffort(recoveryStore, removed, 'user-uninstall');
+        }
       });
     };
   }
@@ -1123,6 +1510,7 @@ export class PluginMarketService {
   ): Promise<PluginMarketInstallResult> {
     const owner = captureMarketOwner();
     const ledger = this.ledgerForOwner(owner);
+    const recoveryStore = this.recoveryStoreForOwner(owner);
     const manager = this.sourceManagerForOwner(owner);
     // 互斥键与 uninstall 一致使用规范化 pluginId，保证同插件的安装/更新/卸载串行。
     return this.withMutation(customMarketPluginId(ref.marketName, ref.ghostId), async () => {
@@ -1156,11 +1544,11 @@ export class PluginMarketService {
         const currentRecord = ledger.installationForGhost(plugin.ghostId);
         const matchesSelectedRoute = Boolean(
           existing &&
-            currentRecord?.installed &&
-            currentRecord.pluginId === pluginId &&
-            currentRecord.sourceKey === sourceKey &&
-            currentRecord.manifestDigest != null &&
-            currentRecord.manifestDigest === reviewInstalledDigest,
+          currentRecord?.installed &&
+          currentRecord.pluginId === pluginId &&
+          currentRecord.sourceKey === sourceKey &&
+          currentRecord.manifestDigest != null &&
+          currentRecord.manifestDigest === reviewInstalledDigest,
         );
         if (existing && !matchesSelectedRoute && options.allowSourceReplacement !== true) {
           throwIpcError('ALREADY_EXISTS', 'A local Plugin already uses this Plugin ID');
@@ -1257,11 +1645,11 @@ export class PluginMarketService {
             const record = ledger.installationForGhost(plugin.ghostId);
             const routeStillMatches = Boolean(
               existing &&
-                record?.installed &&
-                record.pluginId === pluginId &&
-                record.sourceKey === sourceKey &&
-                record.manifestDigest != null &&
-                record.manifestDigest === reviewInstalledDigest,
+              record?.installed &&
+              record.pluginId === pluginId &&
+              record.sourceKey === sourceKey &&
+              record.manifestDigest != null &&
+              record.manifestDigest === reviewInstalledDigest,
             );
             if (existing && !routeStillMatches && options.allowSourceReplacement !== true) {
               throwIpcError('PRECONDITION_FAILED', 'Installed Plugin source changed');
@@ -1285,9 +1673,7 @@ export class PluginMarketService {
           //   按 id 互斥,beforeCommit 的 runtime 复核到 installOrUpdate 落位之间,
           //   同 id 的本地装入/卸载插不进来(否则复核仍会在落位前过期)。
           withCommitLock: (fn) =>
-            this.withMutation(SOURCE_MUTATION_KEY, () =>
-              withGhostInstallLock(plugin.ghostId, fn),
-            ),
+            this.withMutation(SOURCE_MUTATION_KEY, () => withGhostInstallLock(plugin.ghostId, fn)),
           // 溯源写入仍在上面那把 ghost 锁内(afterCommit 由 commit 段调用):
           // 放到锁外时,本地装入能插在"包已落位"与"写下溯源"之间换掉同 id 的包。
           // 锁序:pluginId → SOURCE_MUTATION_KEY → ghostId → ledgerMutation。
@@ -1297,7 +1683,7 @@ export class PluginMarketService {
             // 再读一次目录。后置 I/O 失败不应把成功安装误报成失败或漏写来源。
             const manifestDigest = ghostManifestDigest(packagedManifest);
             await this.withCapturedLedgerMutation(ledger, () => {
-              ledger.upsertInstallation({
+              const installation: PluginMarketInstallationRecord = {
                 pluginId,
                 ghostId: plugin.ghostId,
                 releaseId,
@@ -1314,7 +1700,9 @@ export class PluginMarketService {
                 // 摘要来自实际临时包的 canonical manifest,不是发现快照，也不是
                 // 安装返回的本地化 ghost.manifest；包被替换后不会被当成同源更新。
                 manifestDigest,
-              });
+              };
+              this.clearRecoveryRemovalBestEffort(recoveryStore, installation.ghostId);
+              ledger.upsertInstallation(installation);
             });
             replacedRoute = null;
           },
@@ -1365,6 +1753,7 @@ export class PluginMarketService {
       entries: [],
       settledSourceNames: new Set<string>(),
       unavailableSourceNames: new Set<string>(),
+      indeterminateSourceKeys: new Set<string>(),
     };
     let timeout: ReturnType<typeof setTimeout> | undefined;
     const unavailable = new Promise<CustomMarketDiscovery>((resolve) => {
@@ -1379,6 +1768,8 @@ export class PluginMarketService {
         resolve({
           entries: [...progress.entries],
           unavailableSourceNames: [...unavailableSourceNames],
+          indeterminateSourceKeys: new Set(progress.indeterminateSourceKeys),
+          complete: false,
         });
       }, CUSTOM_MARKET_SNAPSHOT_TIMEOUT_MS);
     });
@@ -1409,6 +1800,7 @@ export class PluginMarketService {
         if (!result.ok) {
           progress.unavailableSourceNames.add(config.name);
           progress.settledSourceNames.add(config.name);
+          progress.indeterminateSourceKeys.add(marketSourceKey(config.source));
           log.warn('custom marketplace discovery failed', {
             market: config.name,
             code: result.code,
@@ -1416,6 +1808,7 @@ export class PluginMarketService {
           return;
         }
         if (result.marketplace.unreadableCount > 0) {
+          progress.indeterminateSourceKeys.add(marketSourceKey(config.source));
           log.warn('custom marketplace has unreadable plugin entries', {
             market: config.name,
             unreadableCount: result.marketplace.unreadableCount,
@@ -1443,10 +1836,18 @@ export class PluginMarketService {
       for (const name of configuredSourceNames) {
         if (!progress.settledSourceNames.has(name)) progress.unavailableSourceNames.add(name);
       }
+      return {
+        entries: [...progress.entries],
+        unavailableSourceNames: [...progress.unavailableSourceNames],
+        indeterminateSourceKeys: new Set(progress.indeterminateSourceKeys),
+        complete: false,
+      };
     }
     return {
       entries: [...progress.entries],
       unavailableSourceNames: [...progress.unavailableSourceNames],
+      indeterminateSourceKeys: new Set(progress.indeterminateSourceKeys),
+      complete: true,
     };
   }
 
@@ -1669,7 +2070,7 @@ export class PluginMarketService {
                           ...options.permissionPolicy,
                           manifest: permissionCap.manifest,
                         }
-                        : options.permissionPolicy,
+                      : options.permissionPolicy,
                 }
               : {}),
             allowSourceReplacement: options.allowSourceReplacement,
@@ -1704,7 +2105,7 @@ export class PluginMarketService {
                           ...options.permissionPolicy,
                           manifest: permissionCap.manifest,
                         }
-                        : options.permissionPolicy,
+                      : options.permissionPolicy,
                 }
               : {}),
             approvedPackageSha256: error.review.packageSha256,
@@ -1747,6 +2148,7 @@ export class PluginMarketService {
     owner: ActiveAppSession,
     ledger: PluginMarketLedger,
   ): Promise<InstalledGhost> {
+    const recoveryStore = this.recoveryStoreForOwner(owner);
     return withGhostInstallLock(plugin.ghostId, async () => {
       const installedNow = getGhostManager()
         .list()
@@ -1811,9 +2213,9 @@ export class PluginMarketService {
           : null;
       const replacingSource = Boolean(
         installedNow &&
-          options.allowSourceReplacement &&
-          currentRecordNow?.installed &&
-          !serverRecordMatchesInstalledGhost(plugin.id, installedNow, currentRecordNow),
+        options.allowSourceReplacement &&
+        currentRecordNow?.installed &&
+        !serverRecordMatchesInstalledGhost(plugin.id, installedNow, currentRecordNow),
       );
       let routeDetached = false;
       let replacedRouteWasSuppressed = false;
@@ -1871,6 +2273,7 @@ export class PluginMarketService {
         throw error;
       });
       await this.withCapturedLedgerMutation(ledger, () => {
+        this.clearRecoveryRemovalBestEffort(recoveryStore, plugin.ghostId);
         ledger.upsertInstallation(recordFrom(plugin, 'market', installed));
       });
       return installed;
@@ -2043,12 +2446,336 @@ export class PluginMarketService {
     }
   }
 
+  private async refreshRecoveryProjection(
+    plugins: readonly VisiblePluginSummary[],
+    customDiscovery: CustomMarketDiscovery,
+    owner: ActiveAppSession,
+    ledger: PluginMarketLedger,
+    serverCatalogAvailable: boolean,
+  ): Promise<void> {
+    const ownerKey = recoveryOwnerKey(owner);
+    try {
+      requireSameMarketOwner(owner);
+      const store = this.recoveryStoreForOwner(owner);
+      const installSubject = defaultInstallSubject(owner);
+      const ledgerData = ledger.read();
+      const local = this.localInstallSnapshot(ledger, ledgerData.installations);
+      const serverCounts = ghostIdCounts(plugins);
+      const pending: RecoveryCandidateInternal[] = [];
+      const review: RecoveryCandidateInternal[] = [];
+      const deferred: RecoveryCandidateInternal[] = [];
+
+      for (const record of Object.values(ledgerData.installations)) {
+        if (record.installed) continue;
+        if (!ledgerData.defaultInstallOptOuts[installSubject]?.includes(record.pluginId)) continue;
+        const ghost = local.ghostsById.get(record.ghostId);
+        if (!ghost || store.hasRemovalReceipt(record)) continue;
+
+        const decision = store.decisionFor(record);
+        const noticeMuted = store.isNoticeMuted(record);
+        if (decision === 'restored') continue;
+        const key = pluginRecoveryCandidateKey(record);
+        const name = stripDirectionalControls(ghost.manifest.name).trim() || record.ghostId;
+
+        let sourceState: 'match' | 'mismatch' | 'deferred' = 'mismatch';
+        if (record.source === 'market' || record.source === 'legacy-adopted') {
+          if (!serverCatalogAvailable) {
+            sourceState = 'deferred';
+          } else {
+            const plugin = plugins.find(
+              (item) => item.ghostId === record.ghostId && serverCounts.get(item.ghostId) === 1,
+            );
+            sourceState =
+              plugin &&
+              plugin.id === record.pluginId &&
+              plugin.scope === record.scope &&
+              plugin.organizationId === record.organizationId
+                ? 'match'
+                : 'mismatch';
+          }
+        } else {
+          const matches = customDiscovery.entries.filter((entry) => {
+            const expectedSource =
+              entry.config.source.type === 'git' ? 'git-market' : 'local-market';
+            return (
+              entry.plugin.ghostId === record.ghostId &&
+              customMarketPluginId(entry.config.name, entry.plugin.ghostId) === record.pluginId &&
+              expectedSource === record.source &&
+              marketSourceKey(entry.config.source) === record.sourceKey &&
+              (record.manifestDigest === undefined ||
+                ghostManifestDigest(entry.plugin.manifest) === record.manifestDigest)
+            );
+          });
+          if (matches.length === 1) {
+            sourceState = 'match';
+          } else if (
+            !customDiscovery.complete ||
+            (record.sourceKey !== undefined &&
+              customDiscovery.indeterminateSourceKeys.has(record.sourceKey))
+          ) {
+            sourceState = 'deferred';
+          }
+        }
+
+        const rawManifestDigest = local.rawDigestByGhostId.get(record.ghostId);
+        const manifestState: 'match' | 'mismatch' | 'deferred' =
+          rawManifestDigest == null
+            ? 'deferred'
+            : record.manifestDigest !== undefined && rawManifestDigest === record.manifestDigest
+              ? 'match'
+              : 'mismatch';
+        let readiness: PluginRecoveryCandidate['readiness'];
+        let reason: PluginRecoveryCandidate['reason'];
+        if (decision === 'review') {
+          readiness = 'review';
+          reason = 'content-mismatch';
+        } else if (sourceState === 'deferred') {
+          readiness = 'deferred';
+          reason = 'source-unavailable';
+        } else if (manifestState === 'deferred') {
+          readiness = 'deferred';
+          reason = 'content-unavailable';
+        } else if (
+          sourceState === 'match' &&
+          manifestState === 'match' &&
+          record.source !== 'legacy-adopted'
+        ) {
+          readiness = 'ready';
+          reason = 'exact-match';
+        } else if (record.source === 'legacy-adopted') {
+          readiness = 'review';
+          reason = 'legacy-unverifiable';
+        } else if (sourceState === 'mismatch') {
+          readiness = 'review';
+          reason = 'source-mismatch';
+        } else {
+          readiness = 'review';
+          reason = 'manifest-mismatch';
+        }
+        const candidate: RecoveryCandidateInternal = {
+          key,
+          record,
+          decision,
+          noticeMuted,
+          display: {
+            candidateId: key,
+            pluginId: record.pluginId,
+            ghostId: record.ghostId,
+            name,
+            version: record.version,
+            sourceType: recoverySourceType(record.source),
+            readiness,
+            reason,
+          },
+        };
+        if (readiness === 'ready') pending.push(candidate);
+        else if (readiness === 'review') review.push(candidate);
+        else deferred.push(candidate);
+      }
+
+      const groups = [pending, review, deferred].map((group) =>
+        group.sort(
+          (a, b) => a.display.name.localeCompare(b.display.name) || a.key.localeCompare(b.key),
+        ),
+      );
+      const selected: RecoveryCandidateInternal[] = [];
+      for (const group of groups) {
+        if (group[0]) selected.push(group[0]);
+      }
+      for (const group of groups) {
+        for (const candidate of group.slice(1)) {
+          if (selected.length >= MAX_RECOVERY_CANDIDATES) break;
+          selected.push(candidate);
+        }
+      }
+      if (selected.length === 0) {
+        this.recoveryProjections.set(ownerKey, {
+          status: NO_PLUGIN_RECOVERY,
+          candidates: [],
+        });
+        return;
+      }
+      const state = pending.length > 0 ? 'pending' : review.length > 0 ? 'review' : 'deferred';
+      const allCandidates = [...pending, ...review, ...deferred];
+      const totalCount = allCandidates.length;
+      const notificationMuted = allCandidates.every((candidate) => candidate.noticeMuted);
+      this.recoveryProjections.set(ownerKey, {
+        status: {
+          state,
+          proposal: {
+            proposalId: recoveryProposalId(owner, state, allCandidates),
+            candidates: selected.map((candidate) => candidate.display),
+            counts: {
+              ready: pending.length,
+              review: review.length,
+              deferred: deferred.length,
+            },
+            totalCount,
+            truncated: selected.length < totalCount,
+            notificationMuted,
+          },
+        },
+        candidates: allCandidates,
+      });
+    } catch (error) {
+      log.warn('plugin recovery analysis deferred', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      this.recoveryProjections.set(ownerKey, {
+        status: { state: 'failed', proposal: null },
+        candidates: [],
+      });
+    }
+  }
+
+  private async verifyRecoveryContent(
+    record: PluginMarketInstallationRecord,
+    installed: InstalledGhost,
+    owner: ActiveAppSession,
+  ): Promise<RecoveryVerification> {
+    const installedDigest = await installedGhostContentDigest(installed.dir);
+    requireSameMarketOwner(owner);
+    if (!installedDigest) return { state: 'deferred' };
+
+    if (record.source === 'market') {
+      let sourceDigest: string;
+      const tempPath = path.join(
+        app.getPath('temp'),
+        `cindy-plugin-recovery-${crypto.randomUUID()}.cindy`,
+      );
+      try {
+        const download = await this.api.download(record.pluginId, record.releaseId);
+        requireSameMarketOwner(owner);
+        if (download.sha256 !== record.sha256) return { state: 'mismatch' };
+        const expiresAt = Date.parse(download.expiresAt);
+        if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return { state: 'deferred' };
+        await downloadVerifiedPlugin(download.url, download, tempPath);
+        requireSameMarketOwner(owner);
+        const inspected = await getGhostManager().inspect(tempPath, {
+          includeContentDigest: true,
+        });
+        if ('rejection' in inspected) {
+          return {
+            state: inspected.rejection.code === 'file-invalid' ? 'mismatch' : 'deferred',
+          };
+        }
+        if (
+          inspected.packageSha256 !== record.sha256 ||
+          inspected.canonicalManifest.id !== record.ghostId ||
+          inspected.canonicalManifest.version !== record.version ||
+          inspected.contentDigest === undefined ||
+          (record.manifestDigest !== undefined &&
+            ghostManifestDigest(inspected.canonicalManifest) !== record.manifestDigest)
+        ) {
+          return { state: 'mismatch' };
+        }
+        sourceDigest = inspected.contentDigest;
+      } finally {
+        await fs.promises.rm(tempPath, { force: true }).catch(() => undefined);
+      }
+      return sourceDigest === installedDigest
+        ? { state: 'match', installedDigest, sourceDigest }
+        : { state: 'mismatch' };
+    }
+
+    if (record.source === 'legacy-adopted') return { state: 'mismatch' };
+    const ref = parseCustomMarketPluginId(record.pluginId);
+    if (!ref) return { state: 'mismatch' };
+    requireSameMarketOwner(owner);
+    return this.sourceManagerForOwner(owner).withDiscoveredSource(
+      ref.marketName,
+      async (discovered) => {
+        requireSameMarketOwner(owner);
+        if (!discovered.result.ok) return { state: 'deferred' };
+        if (
+          marketSourceKey(discovered.config.source) !== record.sourceKey ||
+          (discovered.config.source.type === 'git' ? 'git-market' : 'local-market') !==
+            record.source
+        ) {
+          return { state: 'mismatch' };
+        }
+        const matches = discovered.result.marketplace.plugins.filter(
+          (plugin) => plugin.ghostId === record.ghostId,
+        );
+        if (
+          matches.length !== 1 ||
+          (record.manifestDigest !== undefined &&
+            ghostManifestDigest(matches[0]!.manifest) !== record.manifestDigest)
+        ) {
+          return { state: 'mismatch' };
+        }
+        const sourceDigest = await packableGhostSourceContentDigest(matches[0]!.dir);
+        requireSameMarketOwner(owner);
+        if (sourceDigest === null) return { state: 'deferred' };
+        return sourceDigest === installedDigest
+          ? { state: 'match', installedDigest, sourceDigest }
+          : { state: 'mismatch' };
+      },
+    );
+  }
+
+  /** Re-read authoritative catalog state immediately before an official recovery. */
+  private async verifyOfficialRecoverySource(
+    record: PluginMarketInstallationRecord,
+    owner: ActiveAppSession,
+  ): Promise<'match' | 'mismatch'> {
+    const catalog = await this.api.listAll();
+    requireSameMarketOwner(owner);
+    if (activePurgeKeys(catalog.removals).has(`${record.pluginId}\0${record.ghostId}`)) {
+      throwIpcError('PRECONDITION_FAILED', 'Plugin recovery was superseded by a removal');
+    }
+    const visible = visiblePluginsForOwner(owner, catalog.plugins);
+    const counts = ghostIdCounts(visible);
+    const plugin = visible.find(
+      (candidate) => candidate.ghostId === record.ghostId && counts.get(candidate.ghostId) === 1,
+    );
+    return plugin &&
+      plugin.id === record.pluginId &&
+      plugin.scope === record.scope &&
+      plugin.organizationId === record.organizationId
+      ? 'match'
+      : 'mismatch';
+  }
+
+  /** Re-read both sides of a stale-catalog purge before adopting legacy bytes. */
+  private async verifyOfficialLegacyPurgeSource(
+    record: PluginMarketInstallationRecord,
+    removal: PluginRemovalNotice,
+    owner: ActiveAppSession,
+  ): Promise<boolean> {
+    const catalog = await this.api.listAll();
+    requireSameMarketOwner(owner);
+    const purgeStillActive = catalog.removals.some(
+      (candidate) =>
+        candidate.action === 'purge' &&
+        candidate.pluginId === removal.pluginId &&
+        candidate.ghostId === removal.ghostId &&
+        candidate.scope === removal.scope &&
+        candidate.organizationId === removal.organizationId,
+    );
+    if (!purgeStillActive) return false;
+    const visible = visiblePluginsForOwner(owner, catalog.plugins);
+    const matches = visible.filter(
+      (candidate) =>
+        candidate.id === record.pluginId &&
+        candidate.ghostId === record.ghostId &&
+        candidate.scope === record.scope &&
+        candidate.organizationId === record.organizationId &&
+        candidate.currentRelease.id === record.releaseId &&
+        candidate.currentRelease.version === record.version &&
+        candidate.currentRelease.sha256 === record.sha256,
+    );
+    return matches.length === 1;
+  }
+
   private async applyServerRemovals(
     removals: readonly PluginRemovalNotice[],
+    plugins: readonly VisiblePluginSummary[],
     owner: ActiveAppSession,
     ledger: PluginMarketLedger,
   ): Promise<void> {
     if (removals.length === 0) return;
+    const recoveryStore = this.recoveryStoreForOwner(owner);
     const skip = (removal: PluginRemovalNotice, reason: string): undefined => {
       log.info('server plugin removal skipped', {
         pluginId: removal.pluginId,
@@ -2069,8 +2796,10 @@ export class PluginMarketService {
       if (record.source !== 'market' && record.source !== 'legacy-adopted') {
         return 'non-server-source';
       }
-      if (!record.installed) return 'already-not-installed';
-      if (record.scope !== 'organization') return 'non-organization-scope';
+      if (record.scope !== 'organization' || removal.scope !== 'organization') {
+        return 'non-organization-scope';
+      }
+      if (record.organizationId !== removal.organizationId) return 'organization-mismatch';
       return null;
     };
     const snapshot = ledger.read().installations;
@@ -2085,50 +2814,154 @@ export class PluginMarketService {
         continue;
       }
       const prefilterReason = ledgerGateReason(snapshot[removal.ghostId], removal);
-      if (prefilterReason) {
+      const provisionalPlugins = plugins.filter(
+        (plugin) =>
+          plugin.id === removal.pluginId &&
+          plugin.ghostId === removal.ghostId &&
+          plugin.scope === 'organization' &&
+          plugin.organizationId === removal.organizationId,
+      );
+      const mayVerifyLegacy =
+        prefilterReason === 'ledger-record-missing' && provisionalPlugins.length === 1;
+      if (prefilterReason && !mayVerifyLegacy) {
         skip(removal, prefilterReason);
         continue;
       }
       try {
-        const removed = await this.withMutation(removal.pluginId, async () => {
-          requireSameMarketOwner(owner);
-          const record = ledger.installationForGhost(removal.ghostId);
-          const reason = ledgerGateReason(record, removal);
-          if (reason) return skip(removal, reason);
+        const removed = await this.withMutation(removal.pluginId, () =>
+          withGhostInstallLock(removal.ghostId, async () => {
+            requireSameMarketOwner(owner);
+            let record = ledger.installationForGhost(removal.ghostId);
+            let legacyContentVerified = false;
+            ghostsById ??= new Map(
+              getGhostManager()
+                .list()
+                .map((ghost) => [ghost.manifest.id, ghost]),
+            );
+            const installed = ghostsById.get(removal.ghostId);
 
-          ghostsById ??= new Map(
-            getGhostManager()
-              .list()
-              .map((ghost) => [ghost.manifest.id, ghost]),
-          );
-          const installed = ghostsById.get(removal.ghostId);
-          if (!installed) return skip(removal, 'runtime-not-installed');
-          // 溯源摘要闸:账本记录只证明"市场装过这个 ghostId",不证明现在占位的
-          // 还是那份包——本地 .cindy 可原位替换,替换不写市场账本。摘要对不上
-          // (含 ghost.json 读不出)即视为非服务端安装,不删,与更新路径/连接授权
-          // 的 fail-closed 判据同口径。缺摘要的存量记录放行:被下架的插件已不在
-          // 目录里,digest 迁移永远补不上,fail-closed 会让老安装的合法清理永久失效。
-          if (
-            record?.manifestDigest != null &&
-            installedGhostRawManifestDigest(installed.dir) !== record.manifestDigest
-          ) {
-            return skip(removal, 'manifest-digest-mismatch');
-          }
+            if (!record) {
+              if (!installed) return skip(removal, 'ledger-record-missing');
+              const provisional = provisionalLegacyPurgeRecord(
+                provisionalPlugins[0]!,
+                removal,
+                installed,
+              );
+              if (!provisional) return skip(removal, 'legacy-provenance-unavailable');
+              let verification: RecoveryVerification;
+              try {
+                verification = await this.verifyRecoveryContent(provisional, installed, owner);
+              } catch (error) {
+                if (isIpcError(error) && error.code === 'PRECONDITION_FAILED') throw error;
+                verification = { state: 'deferred' };
+                log.warn('legacy server purge content verification deferred', {
+                  pluginId: removal.pluginId,
+                  ghostId: removal.ghostId,
+                  error: error instanceof Error ? error.message : String(error),
+                });
+              }
+              if (verification.state !== 'match') {
+                return skip(removal, `legacy-content-${verification.state}`);
+              }
+              if (!(await this.verifyOfficialLegacyPurgeSource(provisional, removal, owner))) {
+                return skip(removal, 'legacy-source-changed');
+              }
+              await this.withCapturedLedgerMutation(ledger, () => {
+                requireSameMarketOwner(owner);
+                if (ledger.installationForGhost(removal.ghostId)) {
+                  throwIpcError('PRECONDITION_FAILED', 'Plugin removal candidate changed');
+                }
+                ledger.upsertInstallation(provisional);
+              });
+              requireSameMarketOwner(owner);
+              record = ledger.installationForGhost(removal.ghostId);
+              legacyContentVerified = true;
+            }
+            const reason = ledgerGateReason(record, removal);
+            if (reason) return skip(removal, reason);
 
-          await uninstallGhostAndCleanup(removal.ghostId, { skipMarketLedger: true });
-          await this.withCapturedLedgerMutation(ledger, () => {
-            // userId=null 即不写退订(拍板:purge 对 defaultInstallOptOuts 只读,
-            // 不写也不清;重新上架后按用户既有退订状态决定是否自动装回)。
-            ledger.markRemoved(removal.ghostId, null);
-          });
-          log.info('server plugin removal applied', {
-            pluginId: removal.pluginId,
-            ghostId: removal.ghostId,
-          });
-          return {
-            name: stripDirectionalControls(installed.manifest.name) || null,
-          };
-        });
+            const finalizePurge = () =>
+              this.withCapturedLedgerMutation(ledger, () => {
+                const current = ledger.installationForGhost(removal.ghostId);
+                if (
+                  ledgerGateReason(current, removal) !== null ||
+                  pluginInstallationKey(current!) !== pluginInstallationKey(record!)
+                ) {
+                  throwIpcError('PRECONDITION_FAILED', 'Plugin removal candidate changed');
+                }
+                // userId=null keeps any pre-existing default-install choice.
+                if (current!.installed) ledger.markRemoved(removal.ghostId, null);
+                const removedRecord = ledger.installationForGhost(removal.ghostId);
+                if (removedRecord) {
+                  this.recordRecoveryRemovalBestEffort(
+                    recoveryStore,
+                    removedRecord,
+                    'server-purge',
+                  );
+                }
+              });
+
+            if (!installed) {
+              await finalizePurge();
+              return skip(removal, 'runtime-not-installed');
+            }
+            // 溯源摘要闸:账本记录只证明"市场装过这个 ghostId",不证明现在占位的
+            // 还是那份包——本地 .cindy 可原位替换,替换不写市场账本。摘要对不上
+            // (含 ghost.json 读不出)即视为非服务端安装,不删,与更新路径/连接授权
+            // 的 fail-closed 判据同口径。缺摘要的存量记录放行:被下架的插件已不在
+            // 目录里,digest 迁移永远补不上,fail-closed 会让老安装的合法清理永久失效。
+            if (
+              record?.manifestDigest != null &&
+              installedGhostRawManifestDigest(installed.dir) !== record.manifestDigest
+            ) {
+              await finalizePurge();
+              return skip(removal, 'manifest-digest-mismatch');
+            }
+
+            // Supporting a false ledger record is the new recovery compatibility
+            // path. Unlike the historical installed=true purge, it must prove the
+            // complete directory still equals the recorded release: the 0.1.38
+            // failure window also allowed a local package with the same manifest
+            // but different executable bytes to occupy this id.
+            if (!record!.installed && !legacyContentVerified) {
+              let verification: RecoveryVerification;
+              try {
+                verification = await this.verifyRecoveryContent(record!, installed, owner);
+              } catch (error) {
+                if (isIpcError(error) && error.code === 'PRECONDITION_FAILED') throw error;
+                verification = { state: 'deferred' };
+                log.warn('server plugin purge content verification deferred', {
+                  pluginId: removal.pluginId,
+                  ghostId: removal.ghostId,
+                  error: error instanceof Error ? error.message : String(error),
+                });
+              }
+              if (verification.state !== 'match') {
+                await finalizePurge();
+                return skip(removal, `runtime-content-${verification.state}`);
+              }
+            }
+
+            requireSameMarketOwner(owner);
+            try {
+              await uninstallGhostAndCleanup(removal.ghostId, { skipMarketLedger: true });
+              ghostsById.delete(removal.ghostId);
+            } catch (error) {
+              // The authoritative purge still owns the ledger decision. A later
+              // snapshot can retry physical cleanup without making it recoverable.
+              await finalizePurge();
+              throw error;
+            }
+            await finalizePurge();
+            log.info('server plugin removal applied', {
+              pluginId: removal.pluginId,
+              ghostId: removal.ghostId,
+            });
+            return {
+              name: stripDirectionalControls(installed.manifest.name) || null,
+            };
+          }),
+        );
         if (removed) removedNames.push(removed.name);
       } catch (error) {
         log.error('server plugin removal failed', {
@@ -2200,9 +3033,7 @@ export class PluginMarketService {
               // ghostId 锁内重读卸载意图，不能让旧 snapshot 把插件装回来。
               beforeCommitInLock: () => {
                 const commitLedgerData = ledger.read();
-                if (
-                  commitLedgerData.defaultInstallOptOuts[installSubject]?.includes(summary.id)
-                ) {
+                if (commitLedgerData.defaultInstallOptOuts[installSubject]?.includes(summary.id)) {
                   throw new SilentDefaultInstallCancelledError(
                     'Default Plugin was explicitly uninstalled',
                   );
@@ -2386,6 +3217,55 @@ export class PluginMarketService {
     return this.ledger.bind(ownerScopedUserDataPath('plugin-market', 'ledger.v1.json'));
   }
 
+  private recoveryStoreForOwner(owner: ActiveAppSession): PluginRecoveryStore {
+    requireSameMarketOwner(owner);
+    return this.recoveryStore.bind(ownerScopedUserDataPath('plugin-market', 'ledger.v1.json'));
+  }
+
+  private recordRecoveryRemovalBestEffort(
+    store: PluginRecoveryStore,
+    record: PluginMarketInstallationRecord,
+    reason: PluginRemovalIntent,
+  ): void {
+    try {
+      if (store.hasRemovalReceipt(record)) return;
+      store.recordRemoval(record, reason);
+    } catch (error) {
+      log.warn('plugin recovery removal receipt write failed', {
+        pluginId: record.pluginId,
+        ghostId: record.ghostId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  private clearRecoveryRemovalBestEffort(store: PluginRecoveryStore, ghostId: string): void {
+    try {
+      store.clearRemoval(ghostId);
+    } catch (error) {
+      log.warn('plugin recovery removal receipt clear failed', {
+        ghostId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  private recordRecoveryDecisionBestEffort(
+    store: PluginRecoveryStore,
+    record: PluginMarketInstallationRecord,
+    decision: PluginRecoveryDecisionRecord,
+  ): void {
+    try {
+      store.recordDecision(record, decision);
+    } catch (error) {
+      log.warn('plugin recovery decision write failed after ledger commit', {
+        pluginId: record.pluginId,
+        ghostId: record.ghostId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
   private withLedgerMutation<T>(
     owner: ActiveAppSession,
     operation: () => T | Promise<T>,
@@ -2432,12 +3312,7 @@ export class PluginMarketService {
     try {
       ledger.markRemoved(record.ghostId, tracksDefaultInstall ? installSubject : null);
     } catch (error) {
-      this.restoreMarketRouteAfterFailedReplacement(
-        ledger,
-        record,
-        installSubject,
-        wasSuppressed,
-      );
+      this.restoreMarketRouteAfterFailedReplacement(ledger, record, installSubject, wasSuppressed);
       log.warn('failed to detach Plugin market route before replacement', {
         pluginId: record.pluginId,
         ghostId: record.ghostId,

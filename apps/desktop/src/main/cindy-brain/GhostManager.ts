@@ -43,6 +43,11 @@ import {
 import { readBoundedFileNoFollowSync } from '../utils/readBoundedFile.js';
 import { checkSkillMdConsistency } from './skillSlot.js';
 import {
+  GHOST_CONTENT_DIGEST_SKIP_ROOT_FILES,
+  ghostPackageContentDigest,
+  type GhostPackageContentEntry,
+} from './ghostPackageContentDigest.js';
+import {
   createGhostInstallReceipt,
   GhostInstallReceiptStore,
   hashApprovedSkillContent,
@@ -134,9 +139,7 @@ export type GhostHostTrustOverride = 'cindy-official';
  * 的 `.cindy-trust.json` 可能被误当成官方插件。其它 trust level 仍保留其
  * 原有兼容字段语义；只有官方 level 要求这组不可缺省的完整字段。
  */
-export function isCindyOfficialTrustInfo(
-  trust: GhostTrustInfo | null | undefined,
-): boolean {
+export function isCindyOfficialTrustInfo(trust: GhostTrustInfo | null | undefined): boolean {
   return (
     trust?.level === CINDY_OFFICIAL_GHOST_TRUST.level &&
     trust.publisherSigned === CINDY_OFFICIAL_GHOST_TRUST.publisherSigned &&
@@ -232,6 +235,28 @@ export type UninstallRejection =
   | { code: 'not-installed'; reason: string }
   | { code: 'approval-required'; reason: string }
   | { code: 'io'; reason: string };
+
+async function packageEntriesContentDigest(
+  allEntries: readonly JSZip.JSZipObject[],
+  prefix: string,
+): Promise<string> {
+  const files: GhostPackageContentEntry[] = [];
+  for (const entry of [...allEntries].sort((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+  )) {
+    if (entry.dir || !entry.name.startsWith(prefix)) continue;
+    const rel = entry.name.slice(prefix.length);
+    if (!rel || GHOST_CONTENT_DIGEST_SKIP_ROOT_FILES.has(rel)) continue;
+    const hash = crypto.createHash('sha256');
+    let bytes = 0;
+    await consumeZipEntry(entry, (chunk) => {
+      bytes += chunk.byteLength;
+      hash.update(chunk);
+    });
+    files.push({ path: rel, bytes, sha256: hash.digest('hex') });
+  }
+  return ghostPackageContentDigest(files);
+}
 
 export type UninstallResult = { ok: true } | { rejection: UninstallRejection };
 
@@ -2426,24 +2451,32 @@ export class GhostManager {
    * 零副作用。「装意识前弹确认」(README 安全原则)的数据来源 —— 三个装入
    * 入口(设置页 / 拖入 / 双击)都先 inspect 给用户看明白,确认后才 install。
    */
-  async inspect(lizFilePath: string): Promise<
+  async inspect(
+    lizFilePath: string,
+    options?: { includeContentDigest?: boolean },
+  ): Promise<
     | {
         manifest: GhostManifest;
         /** 包内原始清单，仅供 Main 安全比较。 */
         canonicalManifest: GhostManifest;
         trust: GhostTrustInfo;
         packageSha256: string;
+        contentDigest?: string;
         iconDataUrl?: string;
       }
     | { rejection: InstallRejection }
   > {
     const parsed = await this.parse(lizFilePath);
     if ('rejection' in parsed) return parsed;
+    const contentDigest = options?.includeContentDigest
+      ? await packageEntriesContentDigest(parsed.allEntries, parsed.prefix)
+      : undefined;
     return {
       manifest: parsed.manifest,
       canonicalManifest: parsed.canonicalManifest,
       trust: parsed.trust,
       packageSha256: parsed.packageSha256,
+      ...(contentDigest !== undefined ? { contentDigest } : {}),
       ...(parsed.iconDataUrl !== undefined ? { iconDataUrl: parsed.iconDataUrl } : {}),
     };
   }

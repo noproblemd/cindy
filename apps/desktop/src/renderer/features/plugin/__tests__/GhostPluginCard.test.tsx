@@ -33,6 +33,7 @@ import {
   LegacyGhostRecoveryNotice,
   marketUpdateAllowsPermissionExpansion,
   MarketPluginCard,
+  PluginRecoveryNotice,
 } from '../GhostPluginPage';
 import {
   __ingestGhostBadgeForTest,
@@ -667,5 +668,92 @@ describe('LegacyGhostRecoveryNotice', () => {
 
     expect(screen.getByText('settings.ghosts.legacyRecovery.partialBlocked')).toBeTruthy();
     expect(screen.queryByRole('button')).toBeNull();
+  });
+});
+
+describe('PluginRecoveryNotice', () => {
+  const proposal = {
+    proposalId: 'a'.repeat(64),
+    counts: { ready: 1, review: 1, deferred: 1 },
+    totalCount: 3,
+    truncated: false,
+    notificationMuted: false,
+    candidates: [
+      {
+        candidateId: 'b'.repeat(64),
+        pluginId: `c${'c'.repeat(24)}`,
+        ghostId: 'cindy-test',
+        name: 'Test Plugin',
+        version: '1.0.0',
+        sourceType: 'server' as const,
+        readiness: 'ready' as const,
+        reason: 'exact-match' as const,
+      },
+      {
+        candidateId: 'd'.repeat(64),
+        pluginId: `c${'d'.repeat(24)}`,
+        ghostId: 'cindy-review',
+        name: 'Review Plugin',
+        version: '1.0.0',
+        sourceType: 'legacy' as const,
+        readiness: 'review' as const,
+        reason: 'legacy-unverifiable' as const,
+      },
+      {
+        candidateId: 'e'.repeat(64),
+        pluginId: `c${'e'.repeat(24)}`,
+        ghostId: 'cindy-deferred',
+        name: 'Deferred Plugin',
+        version: '1.0.0',
+        sourceType: 'git-market' as const,
+        readiness: 'deferred' as const,
+        reason: 'source-unavailable' as const,
+      },
+    ],
+  };
+
+  it('shows every recovery class and supports individual and safe batch restore', () => {
+    const onRetry = vi.fn();
+    const onRestore = vi.fn();
+    render(
+      <PluginRecoveryNotice
+        status={{ state: 'pending', proposal }}
+        busy={false}
+        onRetry={onRetry}
+        onKeep={vi.fn()}
+        onRestore={onRestore}
+      />,
+    );
+
+    expect(screen.getByText('settings.ghosts.recovery.reason.exact-match')).toBeTruthy();
+    expect(screen.getByText('settings.ghosts.recovery.reason.legacy-unverifiable')).toBeTruthy();
+    expect(screen.getByText('settings.ghosts.recovery.reason.source-unavailable')).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole('button', { name: 'settings.ghosts.recovery.inline.restoreOne' }),
+    );
+    expect(onRestore).toHaveBeenCalledWith(['b'.repeat(64)]);
+    fireEvent.click(
+      screen.getByRole('button', { name: 'settings.ghosts.recovery.inline.restoreAll' }),
+    );
+    expect(onRestore).toHaveBeenLastCalledWith();
+    fireEvent.click(screen.getByRole('button', { name: 'settings.ghosts.recovery.inline.retry' }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the persistent recovery area available when reminders are muted', () => {
+    const onKeep = vi.fn();
+    render(
+      <PluginRecoveryNotice
+        status={{ state: 'pending', proposal: { ...proposal, notificationMuted: true } }}
+        busy={false}
+        onRetry={vi.fn()}
+        onKeep={onKeep}
+        onRestore={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('Test Plugin')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'settings.ghosts.recovery.inline.muted' }));
+    expect(onKeep).toHaveBeenCalledTimes(1);
   });
 });

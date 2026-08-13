@@ -86,6 +86,7 @@ import type {
   PluginMarketInstallOptions,
   PluginMarketItem,
   PluginMarketSnapshot,
+  PluginRecoveryStatus,
 } from '../../../shared/pluginMarket';
 import type { LegacyGhostRecoveryStatus } from '../../../shared/legacyGhostRecovery';
 import {
@@ -363,6 +364,21 @@ export function GhostPluginPage() {
   const [legacyRecoveryStatus, setLegacyRecoveryStatus] =
     useState<LegacyGhostRecoveryStatus | null>(null);
   const [legacyRecoveryRetrying, setLegacyRecoveryRetrying] = useState(false);
+  const recoveryStatusRequestRef = useRef(0);
+  const [recoveryStatus, setRecoveryStatus] = useState<PluginRecoveryStatus | null>(null);
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const pullRecoveryStatus = useCallback(async () => {
+    const requestId = ++recoveryStatusRequestRef.current;
+    try {
+      const status = await window.electronAPI.pluginMarket.recoveryStatus();
+      if (requestId !== recoveryStatusRequestRef.current) return;
+      setRecoveryStatus(status.state === 'none' ? null : status);
+    } catch {
+      if (requestId === recoveryStatusRequestRef.current) {
+        setRecoveryStatus({ state: 'failed', proposal: null });
+      }
+    }
+  }, []);
   const refreshMarket = useCallback(async (preserveOnError = false) => {
     const requestId = ++marketRefreshRequestRef.current;
     try {
@@ -492,6 +508,35 @@ export function GhostPluginPage() {
         }
       });
   }, [dataOwnerId, installedGhostLocationsKey, mode]);
+  useEffect(() => {
+    recoveryStatusRequestRef.current += 1;
+    setRecoveryStatus(null);
+    setRecoveryBusy(false);
+  }, [dataOwnerId, mode]);
+  useEffect(() => {
+    if (!dataOwnerId || (mode !== 'cloud' && mode !== 'local')) {
+      recoveryStatusRequestRef.current += 1;
+      setRecoveryStatus(null);
+      return;
+    }
+    void pullRecoveryStatus();
+  }, [dataOwnerId, marketSnapshot, mode, pullRecoveryStatus]);
+  useEffect(
+    () =>
+      window.electronAPI.pluginMarket.onRecoveryAvailable(() => {
+        void pullRecoveryStatus();
+      }),
+    [pullRecoveryStatus],
+  );
+  useEffect(() => {
+    const handleResolved = () => {
+      void refreshMarket(true).catch(() => undefined);
+    };
+    window.addEventListener('plugin-market:recovery-resolved', handleResolved);
+    return () => {
+      window.removeEventListener('plugin-market:recovery-resolved', handleResolved);
+    };
+  }, [refreshMarket]);
   // /plugins?ghost=<id> 深链:直接打开该插件详情(配置就绪弹窗等入口复用;
   // 读后即清参数,避免从详情返回列表后又被同一参数拉回详情)。
   useEffect(() => {
@@ -812,10 +857,7 @@ export function GhostPluginPage() {
       pluginId: string;
       options: PluginMarketInstallOptions;
     }): Promise<InstalledGhost | null> => {
-      const result = await window.electronAPI.pluginMarket.install(
-        input.pluginId,
-        input.options,
-      );
+      const result = await window.electronAPI.pluginMarket.install(input.pluginId, input.options);
       return result.ghost ?? null;
     },
     [],
@@ -1012,6 +1054,59 @@ export function GhostPluginPage() {
       }
     }
   }, [refreshMarket]);
+
+  const handleRetryPluginRecovery = useCallback(async () => {
+    setRecoveryBusy(true);
+    try {
+      await refreshMarket();
+      const status = await window.electronAPI.pluginMarket.recoveryStatus();
+      setRecoveryStatus(status.state === 'none' ? null : status);
+    } catch {
+      setRecoveryStatus({ state: 'failed', proposal: null });
+    } finally {
+      setRecoveryBusy(false);
+    }
+  }, [refreshMarket]);
+
+  const handleKeepPluginRecovery = useCallback(async () => {
+    const proposal = recoveryStatus?.proposal;
+    if (!proposal) return;
+    setRecoveryBusy(true);
+    try {
+      const result = await window.electronAPI.pluginMarket.resolveRecovery(
+        proposal.proposalId,
+        'keep',
+      );
+      setRecoveryStatus(result.status.state === 'none' ? null : result.status);
+      await refreshMarket();
+    } catch (error) {
+      toast.error(t(pluginMarketErrorKey(error)));
+    } finally {
+      setRecoveryBusy(false);
+    }
+  }, [recoveryStatus, refreshMarket, t]);
+
+  const handleRestorePluginRecovery = useCallback(
+    async (candidateIds?: string[]) => {
+      const proposal = recoveryStatus?.proposal;
+      if (!proposal || candidateIds?.length === 0) return;
+      setRecoveryBusy(true);
+      try {
+        const result = await window.electronAPI.pluginMarket.resolveRecovery(
+          proposal.proposalId,
+          'restore',
+          candidateIds,
+        );
+        setRecoveryStatus(result.status.state === 'none' ? null : result.status);
+        await refreshMarket();
+      } catch (error) {
+        toast.error(t(pluginMarketErrorKey(error)));
+      } finally {
+        setRecoveryBusy(false);
+      }
+    },
+    [recoveryStatus, refreshMarket, t],
+  );
 
   const handleCreateWithCindy = useCallback(() => {
     saveComposerDraft(NEW_MAKER_DRAFT_KEY, {
@@ -1498,6 +1593,16 @@ export function GhostPluginPage() {
                 </span>
               </div>
 
+              {recoveryStatus ? (
+                <PluginRecoveryNotice
+                  status={recoveryStatus}
+                  busy={recoveryBusy}
+                  onRetry={() => void handleRetryPluginRecovery()}
+                  onKeep={() => void handleKeepPluginRecovery()}
+                  onRestore={(candidateIds) => void handleRestorePluginRecovery(candidateIds)}
+                />
+              ) : null}
+
               {legacyRecoveryStatus ? (
                 <LegacyGhostRecoveryNotice
                   status={legacyRecoveryStatus}
@@ -1595,7 +1700,7 @@ export function GhostPluginPage() {
                     </InstalledPluginOverflow>
                   ) : null}
                 </>
-              ) : !legacyRecoveryStatus ? (
+              ) : !legacyRecoveryStatus && !recoveryStatus ? (
                 <div className="rounded-xl border-[0.5px] border-[var(--border-default)] px-5 py-10 text-center">
                   <p className="text-13 text-[var(--text-secondary)]">
                     {installedItems.length === 0
@@ -1769,6 +1874,120 @@ export function GhostPluginPage() {
   );
 }
 
+export function PluginRecoveryNotice({
+  status,
+  busy,
+  onRetry,
+  onKeep,
+  onRestore,
+}: {
+  status: PluginRecoveryStatus;
+  busy: boolean;
+  onRetry: () => void;
+  onKeep: () => void;
+  onRestore: (candidateIds?: string[]) => void;
+}) {
+  const { t } = useTranslation();
+  if (status.state === 'none') return null;
+  const proposal = status.proposal;
+  const count = proposal?.totalCount ?? 0;
+  const messageKey =
+    status.state === 'review'
+      ? 'settings.ghosts.recovery.inline.review'
+      : status.state === 'pending'
+        ? 'settings.ghosts.recovery.inline.pending'
+        : status.state === 'deferred'
+          ? 'settings.ghosts.recovery.inline.deferred'
+          : 'settings.ghosts.recovery.inline.failed';
+  return (
+    <div className="mb-4 rounded-xl border-[0.5px] border-[var(--border-default)] bg-[var(--surface-elevated)] px-5 py-4 text-left">
+      <p className="text-14 font-medium text-[var(--text-primary)]">
+        {t('settings.ghosts.recovery.inline.title')}
+      </p>
+      <p className="mt-1.5 text-13 leading-5 text-[var(--text-secondary)]">
+        {t(messageKey, { count })}
+      </p>
+      {proposal ? (
+        <ul className="mt-3 max-h-72 space-y-2 overflow-y-auto pr-1">
+          {proposal.candidates.map((candidate) => (
+            <li
+              key={candidate.candidateId}
+              className="flex items-start justify-between gap-3 rounded-lg border border-[var(--border-default)] bg-[var(--surface-chip)] px-3 py-2.5"
+            >
+              <div className="min-w-0">
+                <p className="truncate text-13 font-medium text-[var(--text-primary)]">
+                  {candidate.name}
+                </p>
+                <p className="mt-0.5 break-all text-12 text-[var(--text-tertiary)]">
+                  {candidate.ghostId} · {candidate.version}
+                </p>
+                <p className="mt-1 text-12 leading-4 text-[var(--text-secondary)]">
+                  {t(`settings.ghosts.recovery.reason.${candidate.reason}`)}
+                </p>
+              </div>
+              {candidate.readiness === 'ready' ? (
+                <button
+                  type="button"
+                  onClick={() => onRestore([candidate.candidateId])}
+                  disabled={busy}
+                  className="inline-flex h-8 shrink-0 items-center rounded-full border border-[var(--border-default)] px-3 text-12 font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--surface-hover-soft)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] disabled:cursor-wait disabled:opacity-55"
+                >
+                  {t('settings.ghosts.recovery.inline.restoreOne')}
+                </button>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {proposal?.truncated ? (
+        <p className="mt-2 text-12 text-[var(--text-tertiary)]">
+          {t('settings.ghosts.recovery.inline.truncated', { count: proposal.totalCount })}
+        </p>
+      ) : null}
+      <div className="mt-3 flex flex-wrap gap-2.5">
+        {proposal && proposal.counts.ready > 0 ? (
+          <button
+            type="button"
+            onClick={() => onRestore()}
+            disabled={busy}
+            className="inline-flex h-9 items-center rounded-full bg-[var(--confirm-btn-primary-bg)] px-4 text-12 font-medium text-[var(--confirm-btn-primary-text)] transition-colors hover:bg-[var(--confirm-btn-primary-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] disabled:cursor-wait disabled:opacity-55"
+          >
+            {t('settings.ghosts.recovery.inline.restoreAll', {
+              count: proposal.counts.ready,
+            })}
+          </button>
+        ) : null}
+        <button
+          type="button"
+          onClick={onRetry}
+          disabled={busy}
+          className={cn(
+            'inline-flex h-9 items-center rounded-full border border-[var(--border-default)] px-4 text-12 font-medium text-[var(--text-primary)]',
+            'transition-[background-color,border-color,opacity,transform] duration-150 hover:bg-[var(--surface-hover-soft)] active:scale-[0.98]',
+            'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] disabled:cursor-wait disabled:opacity-55 disabled:active:scale-100',
+          )}
+        >
+          {busy
+            ? t('settings.ghosts.recovery.inline.retrying')
+            : t('settings.ghosts.recovery.inline.retry')}
+        </button>
+        {proposal ? (
+          <button
+            type="button"
+            onClick={onKeep}
+            disabled={busy}
+            className="inline-flex h-9 items-center rounded-full px-4 text-12 font-medium text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--surface-hover-soft)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] disabled:cursor-wait disabled:opacity-55"
+          >
+            {proposal.notificationMuted
+              ? t('settings.ghosts.recovery.inline.muted')
+              : t('settings.ghosts.recovery.inline.keep')}
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 export function LegacyGhostRecoveryNotice({
   status,
   retrying,
@@ -1835,9 +2054,7 @@ export function MarketPluginCard({
   const unavailable = busy;
   const replacementDescriptionId = useId();
   const replacementDescription =
-    item.installState === 'conflict'
-      ? t('settings.ghosts.market.replaceDescription')
-      : undefined;
+    item.installState === 'conflict' ? t('settings.ghosts.market.replaceDescription') : undefined;
   return (
     <article
       className={cn(
@@ -1852,9 +2069,7 @@ export function MarketPluginCard({
         onClick={onSelect}
         disabled={unavailable}
         aria-label={item.name}
-        aria-describedby={
-          replacementDescription ? replacementDescriptionId : undefined
-        }
+        aria-describedby={replacementDescription ? replacementDescriptionId : undefined}
         className={cn(
           'flex min-w-0 flex-1 items-start gap-4 self-stretch text-left',
           'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]',
@@ -1908,9 +2123,7 @@ export function MarketPluginCard({
           onClick={onSelect}
           disabled={unavailable}
           aria-label={t('settings.ghosts.market.detailsAria', { name: item.name })}
-          aria-describedby={
-            replacementDescription ? replacementDescriptionId : undefined
-          }
+          aria-describedby={replacementDescription ? replacementDescriptionId : undefined}
           className={cn(
             'group/market-details absolute inset-0 flex items-start justify-end rounded-xl text-[var(--text-tertiary)]',
             'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] disabled:cursor-not-allowed disabled:opacity-40',
@@ -1938,9 +2151,7 @@ export function MarketPluginCard({
                 ? t('settings.ghosts.market.replaceAria', { name: item.name })
                 : t('settings.ghosts.page.installAria', { name: item.name })
             }
-            aria-describedby={
-              replacementDescription ? replacementDescriptionId : undefined
-            }
+            aria-describedby={replacementDescription ? replacementDescriptionId : undefined}
             className={cn(
               'relative z-[1] inline-flex h-8 shrink-0 items-center rounded-full border border-[var(--border-default)] bg-[var(--surface-elevated)] px-3.5 text-12 font-medium text-[var(--text-primary)]',
               'transition-[background-color,border-color,transform,opacity] duration-150 hover:bg-[var(--surface-hover-soft)] active:scale-[0.98]',
