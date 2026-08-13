@@ -14,6 +14,15 @@ vi.mock('../worktree/gitExec', () => ({
   GitExecError: class GitExecError extends Error {},
 }));
 
+vi.mock('../worktree/safeDirectory', () => ({
+  beginSafeDirectoryRetention: () => ({
+    addExact: vi.fn(),
+    addSubtree: vi.fn(),
+    release: vi.fn(),
+  }),
+  reconcileSafeDirectories: vi.fn(async () => undefined),
+}));
+
 vi.mock('../worktree/includePatternsEngine', () => ({
   applyWorktreeIncludeFile: vi.fn(async () => []),
   listChangedWorktreeIncludeFiles: vi.fn(async () => []),
@@ -106,6 +115,20 @@ describe('createWorktree naming authority', () => {
       },
     });
     expect(storeMap.get('session-1')).toEqual(result.ok ? result.meta : undefined);
+  });
+
+  it('does not write safe.directory during a normal successful creation', async () => {
+    await expect(create('fix-login')).resolves.toMatchObject({ ok: true });
+
+    expect(
+      gitExecMock.mock.calls.some(
+        ([args]) =>
+          Array.isArray(args) &&
+          args[0] === 'config' &&
+          args.includes('--global') &&
+          args.includes('safe.directory'),
+      ),
+    ).toBe(false);
   });
 
   it('preserves an explicit legal name and still rejects an explicit illegal name', async () => {

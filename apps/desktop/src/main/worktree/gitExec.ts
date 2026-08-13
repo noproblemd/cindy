@@ -4,7 +4,7 @@
  * 职责:
  *   - 用 child_process.execFile 调用 git, 保留 stderr/stdout/exitCode
  *   - 自动处理 dubious-ownership: 若 stderr 含 "dubious ownership", 提取路径,
- *     `git config --global --add safe.directory <path>`, 重试**一次**原命令
+ *     交给 safeDirectory 所有权台账按需添加全局信任, 重试**一次**原命令
  *   - 抛出 GitExecError 让上层 errorClassifier 解析为 WorktreeError
  *
  * 不在这里做 errorClassifier — 那是上层 createWorktree/removeWorktree 的职责,
@@ -12,8 +12,10 @@
  */
 
 import { execFile, type ExecFileOptions } from 'node:child_process';
+import path from 'node:path';
 
 import { killProcessTree } from '../scheduler-host/proc-util';
+import { ensureSafeDirectory } from './safeDirectory';
 
 export interface GitExecResult {
   stdout: string;
@@ -437,13 +439,20 @@ function execFileOnce(
  *   fatal: detected dubious ownership in repository at C:/path/to/repo
  */
 function extractDubiousPath(stderr: string): string | null {
-  // 优先匹配带引号的形态(各平台/版本通用)
-  const quoted = stderr.match(/dubious ownership in repository at ['"]([^'"]+)['"]/i);
-  if (quoted) return quoted[1];
-  // 兜底: 不带引号(老 git 版本)
-  const bare = stderr.match(/dubious ownership in repository at\s+(\S+)/i);
-  if (bare) return bare[1];
-  return null;
+  // 取错误行剩余全文，再只剥最外层成对引号。不能用 [^'"]+：合法路径本身可以
+  // 含单引号，Git 会输出 `at '/repo with 'quote''`。
+  const match = stderr.match(/^fatal: detected dubious ownership in repository at\s+(.+)$/im);
+  if (!match) return null;
+  let candidate = match[1].trim();
+  if (
+    candidate.length >= 2 &&
+    ((candidate.startsWith("'") && candidate.endsWith("'")) ||
+      (candidate.startsWith('"') && candidate.endsWith('"')))
+  ) {
+    candidate = candidate.slice(1, -1);
+  }
+  if (!candidate || candidate.includes('\0') || !path.isAbsolute(candidate)) return null;
+  return candidate;
 }
 
 /**
@@ -451,7 +460,8 @@ function extractDubiousPath(stderr: string): string | null {
  *
  * 行为:
  *   - 第一次 execFile 成功 → 直接 resolve
- *   - 失败 + stderr 含 "dubious ownership" → 提取 path, 配 safe.directory, 重试**一次**
+ *   - 失败 + 标准 dubious-ownership 提示 → 提取绝对 path, 按需登记 safe.directory,
+ *     重试**一次**
  *   - 重试仍失败 → 抛 GitExecError(stderr 仍是 dubious-ownership, 让 classifier 走兜底)
  *   - 任何其他失败 → 抛 GitExecError 不重试
  */
@@ -467,19 +477,15 @@ export async function gitExec(
     // spawn ENOENT(git 未安装) 也走 GitExecError, 这里不该重试
     if (err.cause?.code === 'ENOENT') throw err;
 
-    if (/dubious ownership/i.test(err.stderr)) {
-      const dubiousPath = extractDubiousPath(err.stderr) ?? cwd;
-      if (dubiousPath) {
-        try {
-          await execFileOnce(
-            ['config', '--global', '--add', 'safe.directory', dubiousPath],
-          );
-          // 配完 safe.directory 后重试原命令
-          return await execFileOnce(args, cwd, opts);
-        } catch {
-          // 重试或配置失败都直接抛原始错误(让 classifier 报 dubious-ownership)
-          throw err;
-        }
+    const dubiousPath = extractDubiousPath(err.stderr);
+    if (dubiousPath) {
+      try {
+        await ensureSafeDirectory(dubiousPath, opts?.extraEnv);
+        // 配完 safe.directory 后重试原命令
+        return await execFileOnce(args, cwd, opts);
+      } catch {
+        // 重试或配置失败都直接抛原始错误(让 classifier 报 dubious-ownership)
+        throw err;
       }
     }
     throw err;

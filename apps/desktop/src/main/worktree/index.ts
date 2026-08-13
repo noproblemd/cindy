@@ -32,6 +32,7 @@ export {
   recycleWorktreeForRemovedSession,
   reconcileWorktreesForDeletedSessions,
 } from './sessionRemovalRecycle';
+export { reconcileSafeDirectories } from './safeDirectory';
 export {
   getWorktreeRestoreStatus,
   restoreMissingManagedWorktreeForSession,
