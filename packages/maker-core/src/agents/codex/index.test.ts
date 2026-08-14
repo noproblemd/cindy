@@ -11780,6 +11780,10 @@ describe('CodexAgent MCP thread context hooks', () => {
       workingDir: '/repo',
       permissionMode: 'auto',
     });
+    const events: AgentEvent[] = [];
+    void (async () => {
+      for await (const event of handle.events()) events.push(event);
+    })();
     // forceConfirmToolCall 恒 false:不靠宿主自带 policy 拦,专门验证 Cindy core 在无人值守下的兜底。
     const policy: TurnPermissionPolicy = {
       origin: { kind: 'im', channel: 'wechat', taskId: 'task-danger' },
@@ -11808,6 +11812,15 @@ describe('CodexAgent MCP thread context hooks', () => {
       })).resolves.toEqual({ decision: 'accept' });
     }
     expect(resolver).not.toHaveBeenCalled();
+    await waitForExpectation(() => {
+      expect(events).toContainEqual(expect.objectContaining({
+        type: 'error',
+        data: expect.objectContaining({
+          isTerminal: false,
+          message: expect.stringContaining('[AUTO_REVIEW_BLOCKED]'),
+        }),
+      }));
+    });
     await handle.close();
   });
 
@@ -11846,6 +11859,57 @@ describe('CodexAgent MCP thread context hooks', () => {
     await handle.close();
   });
 
+  it('policy turn (unattended Auto): notifies once for an unclassifiable command denial', async () => {
+    const agent = new CodexAgent(createDeps());
+    const host = installFakeHost(agent, (method) => {
+      if (method === Method.TurnStart) return { turn: { id: 'turn-policy-unclassifiable' } };
+      return undefined;
+    });
+    const handle = await agent.startSession({
+      sessionId: 'session-policy-unclassifiable',
+      model: 'gpt-5.5',
+      workingDir: '/repo',
+      permissionMode: 'auto',
+    });
+    const events: AgentEvent[] = [];
+    void (async () => {
+      for await (const event of handle.events()) events.push(event);
+    })();
+    const policy: TurnPermissionPolicy = {
+      origin: { kind: 'im', channel: 'wechat', taskId: 'task-unclassifiable' },
+      confirmationSurface: 'desktop',
+      forceConfirmToolCall: () => false,
+    };
+    await handle.send({ type: 'user', content: 'need permissions' }, { turnPermissionPolicy: policy });
+    const handlers = host.getThreadHandlers();
+    if (!handlers?.commandExecutionApproval) throw new Error('expected commandExecutionApproval handler');
+
+    await expect(handlers.commandExecutionApproval({
+      threadId: 'start-thread-id', turnId: 'turn-policy-unclassifiable', itemId: 'deny-1',
+      command: 'rm -rf /tmp/x', cwd: '/repo',
+    })).resolves.toEqual({ decision: 'decline' });
+    await expect(handlers.commandExecutionApproval({
+      threadId: 'start-thread-id', turnId: 'turn-policy-unclassifiable', itemId: 'deny-2',
+      command: 'rm -rf /tmp/y', cwd: '/repo',
+    })).resolves.toEqual({ decision: 'decline' });
+    await waitForExpectation(() => {
+      expect(events.filter((event) =>
+        event.type === 'error' && String((event.data as { message?: unknown }).message).includes('[AUTO_REVIEW_BLOCKED]'),
+      )).toHaveLength(1);
+    });
+    handlers.turnCompleted?.({
+      threadId: 'start-thread-id',
+      turn: { id: 'turn-policy-unclassifiable', status: 'completed' },
+    });
+    await waitForExpectation(() => {
+      expect(events).toContainEqual(expect.objectContaining({
+        type: 'done',
+        data: expect.objectContaining({ autoReviewBlocked: true }),
+      }));
+    });
+    await handle.close();
+  });
+
   it('auto-approves deterministic safe actions even without an interaction resolver', async () => {
     const agent = new CodexAgent(createDeps());
     const host = installFakeHost(agent);
@@ -11876,6 +11940,10 @@ describe('CodexAgent MCP thread context hooks', () => {
       workingDir: '/repo',
       permissionMode: 'auto',
     });
+    const events: AgentEvent[] = [];
+    const consumeEvents = (async () => {
+      for await (const event of handle.events()) events.push(event);
+    })();
     const resolver = vi.fn(async () => ({ kind: 'permission' as const, behavior: 'allow' as const }));
     handle.setInteractionResolver(resolver);
     const handlers = host.getThreadHandlers();
@@ -11906,8 +11974,91 @@ describe('CodexAgent MCP thread context hooks', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(resolver).not.toHaveBeenCalled();
     expect(host.request.mock.calls.some(([method]) => method === 'thread/approveGuardianDeniedAction')).toBe(false);
+    await waitForExpectation(() => {
+      expect(events).toContainEqual(expect.objectContaining({
+        type: 'error',
+        data: expect.objectContaining({
+          isTerminal: false,
+          message: expect.stringContaining('[AUTO_REVIEW_BLOCKED]'),
+        }),
+      }));
+    });
     await handle.close();
+    await consumeEvents;
   });
+
+  it.each([
+    ['Ask', 'ask'],
+    ['Full access', 'bypassPermissions'],
+  ] as const)(
+    'ignores a delayed Guardian denial after switching from Auto to %s',
+    async (_label, permissionMode) => {
+      const turnId = `turn-guardian-late-${permissionMode}`;
+      const agent = new CodexAgent(createDeps());
+      const host = installFakeHost(agent, (method) => {
+        if (method === Method.TurnStart) return { turn: { id: turnId } };
+        if (method === Method.TurnInterrupt) return {};
+        return undefined;
+      });
+      const handle = await agent.startSession({
+        sessionId: `session-guardian-late-${permissionMode}`,
+        model: 'gpt-5.5',
+        providerId: 'openai',
+        workingDir: '/repo',
+        permissionMode: 'auto',
+      });
+      const events: AgentEvent[] = [];
+      const consumeEvents = (async () => {
+        for await (const event of handle.events()) events.push(event);
+      })();
+      await handle.send({ type: 'user', content: 'do work' });
+      if (!handle.setPermissionMode) throw new Error('expected setPermissionMode');
+      await handle.setPermissionMode(permissionMode);
+
+      const handlers = host.getThreadHandlers();
+      if (!handlers?.autoApprovalReviewCompleted) {
+        throw new Error('expected autoApprovalReviewCompleted');
+      }
+      handlers.autoApprovalReviewCompleted({
+        threadId: 'start-thread-id',
+        turnId,
+        startedAtMs: 1_000,
+        completedAtMs: 1_042,
+        reviewId: `review-late-${permissionMode}`,
+        targetItemId: `item-late-${permissionMode}`,
+        decisionSource: 'agent',
+        review: {
+          status: 'denied',
+          riskLevel: 'high',
+          userAuthorization: 'low',
+          rationale: 'The command removes persistent data.',
+        },
+        action: {
+          type: 'command',
+          source: 'shell',
+          command: 'rm -f /tmp/data.db',
+          cwd: '/repo',
+        },
+      });
+      handlers.turnCompleted?.({
+        threadId: 'start-thread-id',
+        turn: { id: turnId, status: 'completed' },
+      });
+
+      await waitForExpectation(() => {
+        expect(events).toContainEqual(expect.objectContaining({ type: 'done' }));
+      });
+      expect(events.some((event) =>
+        event.type === 'error' &&
+        String((event.data as { message?: unknown }).message).includes('[AUTO_REVIEW_BLOCKED]'),
+      )).toBe(false);
+      const done = events.find((event) => event.type === 'done');
+      expect(done?.data).not.toHaveProperty('autoReviewBlocked');
+
+      await handle.close();
+      await consumeEvents;
+    },
+  );
 
   it('keeps Auto and switches to the current-model fallback when Guardian times out', async () => {
     const reviewAutoPermissionAction = vi.fn(async () => ({ verdict: 'allow' as const }));
@@ -19744,6 +19895,79 @@ describe('CodexAgent plan mode', () => {
     await handle.close();
   });
 
+  it('keeps the Auto block notice deduped across an approved plan implementation turn', async () => {
+    const agent = new CodexAgent(createDeps());
+    const host = installTurnHost(agent);
+    const handle = await agent.startSession({
+      sessionId: 'session-plan-approve-auto-block-dedupe',
+      model: 'gpt-5.4',
+      workingDir: '/repo',
+      permissionMode: 'auto',
+      planMode: true,
+    });
+    const events: AgentEvent[] = [];
+    void (async () => {
+      for await (const event of handle.events()) events.push(event);
+    })();
+    handle.setInteractionResolver(async () => ({ kind: 'plan_review', behavior: 'allow' }));
+
+    await handle.send({ type: 'user', content: 'make a plan' });
+    const handlers = host.getThreadHandlers();
+    if (!handlers?.autoApprovalReviewCompleted) throw new Error('expected Guardian handler');
+    handlers.autoApprovalReviewCompleted({
+      threadId: 'start-thread-id',
+      turnId: 'turn-1',
+      startedAtMs: 1,
+      completedAtMs: 2,
+      reviewId: 'review-plan',
+      targetItemId: 'blocked-plan',
+      decisionSource: 'agent',
+      review: {
+        status: 'denied',
+        riskLevel: 'high',
+        userAuthorization: 'low',
+        rationale: 'blocked during plan',
+      },
+      action: {
+        type: 'command',
+        source: 'shell',
+        command: 'rm -rf /tmp/plan-output',
+        cwd: '/repo',
+      },
+    });
+    runPlanTurn(host, 'turn-1', '1. do X');
+    await vi.waitFor(() => expect(turnStartCalls(host)).toHaveLength(2));
+    handlers.autoApprovalReviewCompleted({
+      threadId: 'start-thread-id',
+      turnId: 'turn-2',
+      startedAtMs: 3,
+      completedAtMs: 4,
+      reviewId: 'review-implementation',
+      targetItemId: 'blocked-implementation',
+      decisionSource: 'agent',
+      review: {
+        status: 'denied',
+        riskLevel: 'high',
+        userAuthorization: 'low',
+        rationale: 'blocked during implementation',
+      },
+      action: {
+        type: 'command',
+        source: 'shell',
+        command: 'rm -rf /tmp/implementation-output',
+        cwd: '/repo',
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(events.filter((event) =>
+        event.type === 'error' &&
+        String((event.data as { message?: unknown }).message).includes('[AUTO_REVIEW_BLOCKED]'),
+      )).toHaveLength(1);
+    });
+    await handle.close();
+  });
+
   it('requests the default marker again when turn/start retries after a daemon restart', async () => {
     const agent = new CodexAgent(createDeps());
     let turnStartCount = 0;
@@ -19932,6 +20156,83 @@ describe('CodexAgent plan mode', () => {
     // 但一次性勾选已在首次 send 消耗。
     expect(reviseParams.collaborationMode).toEqual({ mode: 'plan', settings: PLAN_SETTINGS });
     expect(handle.getPlanMode?.()).toBe(false);
+    await handle.close();
+  });
+
+  it('keeps the Auto block notice deduped across a plan revision turn', async () => {
+    const agent = new CodexAgent(createDeps());
+    const host = installTurnHost(agent);
+    const handle = await agent.startSession({
+      sessionId: 'session-plan-revision-auto-block-dedupe',
+      model: 'gpt-5.4',
+      workingDir: '/repo',
+      permissionMode: 'auto',
+      planMode: true,
+    });
+    const events: AgentEvent[] = [];
+    void (async () => {
+      for await (const event of handle.events()) events.push(event);
+    })();
+    handle.setInteractionResolver(async () => ({
+      kind: 'plan_review',
+      behavior: 'deny',
+      reason: '先补测试',
+    }));
+
+    await handle.send({ type: 'user', content: 'make a plan' });
+    const handlers = host.getThreadHandlers();
+    if (!handlers?.autoApprovalReviewCompleted) throw new Error('expected Guardian handler');
+    handlers.autoApprovalReviewCompleted({
+      threadId: 'start-thread-id',
+      turnId: 'turn-1',
+      startedAtMs: 1,
+      completedAtMs: 2,
+      reviewId: 'review-plan-revision',
+      targetItemId: 'blocked-plan',
+      decisionSource: 'agent',
+      review: {
+        status: 'denied',
+        riskLevel: 'high',
+        userAuthorization: 'low',
+        rationale: 'blocked during plan',
+      },
+      action: {
+        type: 'command',
+        source: 'shell',
+        command: 'rm -rf /tmp/plan-output',
+        cwd: '/repo',
+      },
+    });
+    runPlanTurn(host, 'turn-1', '1. do X');
+    await vi.waitFor(() => expect(turnStartCalls(host)).toHaveLength(2));
+    handlers.autoApprovalReviewCompleted({
+      threadId: 'start-thread-id',
+      turnId: 'turn-2',
+      startedAtMs: 3,
+      completedAtMs: 4,
+      reviewId: 'review-revision',
+      targetItemId: 'blocked-revision',
+      decisionSource: 'agent',
+      review: {
+        status: 'denied',
+        riskLevel: 'high',
+        userAuthorization: 'low',
+        rationale: 'blocked during revision',
+      },
+      action: {
+        type: 'command',
+        source: 'shell',
+        command: 'rm -rf /tmp/revision-output',
+        cwd: '/repo',
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(events.filter((event) =>
+        event.type === 'error' &&
+        String((event.data as { message?: unknown }).message).includes('[AUTO_REVIEW_BLOCKED]'),
+      )).toHaveLength(1);
+    });
     await handle.close();
   });
 
@@ -20331,6 +20632,116 @@ describe('CodexAgent plan mode', () => {
     expect(seen).toHaveLength(1);
 
     pendingDecision.resolve({ kind: 'plan_review', behavior: 'deny' });
+    await handle.close();
+  });
+
+  it('drops an approved stale plan review after a newer Auto-blocked normal turn', async () => {
+    const agent = new CodexAgent(createDeps());
+    const host = installTurnHost(agent);
+    const handle = await agent.startSession({
+      sessionId: 'session-stale-plan-review-after-normal-turn',
+      model: 'gpt-5.4',
+      workingDir: '/repo',
+      permissionMode: 'auto',
+      planMode: true,
+    });
+    const pendingDecision = deferred<InteractionDecision>();
+    const interactions: InteractionRequest[] = [];
+    const events: AgentEvent[] = [];
+    void (async () => {
+      for await (const event of handle.events()) events.push(event);
+    })();
+    handle.setInteractionResolver(async (req) => {
+      interactions.push(req);
+      return pendingDecision.promise;
+    });
+
+    await handle.send({ type: 'user', content: 'make a plan' });
+    runPlanTurn(host, 'turn-1', '1. do X');
+    await vi.waitFor(() => expect(interactions).toHaveLength(1));
+
+    await handle.send({ type: 'user', content: 'do something else' }, { planMode: false });
+    const handlers = host.getThreadHandlers();
+    if (!handlers?.autoApprovalReviewCompleted) throw new Error('expected Guardian handler');
+    handlers.turnStarted?.({ threadId: 'start-thread-id', turn: { id: 'turn-2' } });
+    handlers.autoApprovalReviewCompleted({
+      threadId: 'start-thread-id',
+      turnId: 'turn-2',
+      startedAtMs: 1,
+      completedAtMs: 2,
+      reviewId: 'review-new-normal-turn',
+      targetItemId: 'blocked-new-normal-turn',
+      decisionSource: 'agent',
+      review: {
+        status: 'denied',
+        riskLevel: 'high',
+        userAuthorization: 'low',
+        rationale: 'blocked during newer turn',
+      },
+      action: {
+        type: 'command',
+        source: 'shell',
+        command: 'rm -rf /tmp/new-turn-output',
+        cwd: '/repo',
+      },
+    });
+    handlers.turnCompleted?.({
+      threadId: 'start-thread-id',
+      turn: { id: 'turn-2', status: 'completed' },
+    });
+    await vi.waitFor(() => {
+      expect(events.filter((event) =>
+        event.type === 'error'
+        && String((event.data as { message?: unknown }).message).includes('[AUTO_REVIEW_BLOCKED]'),
+      )).toHaveLength(1);
+      expect(events.some((event) =>
+        event.type === 'done'
+        && (event.data as { autoReviewBlocked?: unknown }).autoReviewBlocked === true,
+      )).toBe(true);
+    });
+
+    pendingDecision.resolve({ kind: 'plan_review', behavior: 'allow' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(turnStartCalls(host)).toHaveLength(2);
+    expect(events.filter((event) =>
+      event.type === 'error'
+      && String((event.data as { message?: unknown }).message).includes('[AUTO_REVIEW_BLOCKED]'),
+    )).toHaveLength(1);
+    await handle.close();
+  });
+
+  it('keeps a newer Plan cycle active when an older plan review resolves late', async () => {
+    const agent = new CodexAgent(createDeps());
+    const host = installTurnHost(agent);
+    const handle = await startPlanSession(
+      agent,
+      host,
+      'session-stale-plan-review-after-new-plan-turn',
+    );
+    const firstDecision = deferred<InteractionDecision>();
+    const interactions: InteractionRequest[] = [];
+    handle.setInteractionResolver(async (req) => {
+      interactions.push(req);
+      if (interactions.length === 1) return firstDecision.promise;
+      return { kind: 'plan_review', behavior: 'deny', dismissed: true };
+    });
+
+    await handle.send({ type: 'user', content: 'make the first plan' });
+    runPlanTurn(host, 'turn-1', '1. first plan');
+    await vi.waitFor(() => expect(interactions).toHaveLength(1));
+
+    await handle.send({ type: 'user', content: 'make a newer plan' }, { planMode: true });
+    expect(turnStartCalls(host)).toHaveLength(2);
+    firstDecision.resolve({ kind: 'plan_review', behavior: 'allow' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(turnStartCalls(host)).toHaveLength(2);
+
+    runPlanTurn(host, 'turn-2', '1. newer plan');
+    await vi.waitFor(() => expect(interactions).toHaveLength(2));
+    expect(interactions[1]).toMatchObject({
+      kind: 'plan_review',
+      plan: '1. newer plan',
+    });
     await handle.close();
   });
 

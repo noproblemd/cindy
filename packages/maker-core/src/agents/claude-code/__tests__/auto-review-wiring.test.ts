@@ -29,12 +29,20 @@ import type { InteractionDecision, InteractionRequest } from '../../../types/eve
 import type { Logger } from '../../../interfaces/logger.js';
 
 const sdkMock = vi.hoisted(() => ({ forkSession: vi.fn(), query: vi.fn() }));
+const imageResizerMock = vi.hoisted(() => ({
+  process: vi.fn(async (p: string) => p),
+  validateBuffer: vi.fn(async () => true),
+}));
 vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
   forkSession: sdkMock.forkSession,
   query: sdkMock.query,
 }));
+vi.mock('../../shared/image-resizer.js', () => ({
+  getDefaultImageResizer: () => imageResizerMock,
+}));
 
 import { ClaudeCodeAgent } from '../index.js';
+import { Session } from '../../../session.js';
 
 const tempDirs: string[] = [];
 const originalClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
@@ -79,6 +87,7 @@ function createFakeQuery(
   rejectPermissionModeChange = false,
 ) {
   let initEmitted = false;
+  let pendingNext: ((result: IteratorResult<unknown>) => void) | null = null;
   return {
     [Symbol.asyncIterator]() {
       return {
@@ -95,11 +104,19 @@ function createFakeQuery(
               },
             });
           }
-          return new Promise<IteratorResult<unknown>>(() => {});
+          return new Promise<IteratorResult<unknown>>((resolve) => {
+            pendingNext = resolve;
+          });
         },
       };
     },
-    setPermissionMode: vi.fn(async () => {
+    emit(message: unknown) {
+      const resolve = pendingNext;
+      pendingNext = null;
+      resolve?.({ done: false, value: message });
+    },
+    setPermissionMode: vi.fn(async (_mode: string) => {
+      void _mode;
       if (rejectPermissionModeChange) throw new Error('permission transport failed');
     }),
     setModel: vi.fn(async () => {}),
@@ -169,7 +186,17 @@ async function startSession(
     permissionMode,
   });
   const queryOptions = sdkMock.query.mock.calls.at(-1)?.[0]?.options as
-    | { canUseTool?: CanUseToolFn; permissionMode?: string; model?: string }
+    | {
+        canUseTool?: CanUseToolFn;
+        permissionMode?: string;
+        model?: string;
+        resume?: string;
+        hooks?: {
+          PreToolUse?: Array<{
+            hooks: Array<(input: Record<string, unknown>) => Promise<Record<string, unknown>>>;
+          }>;
+        };
+      }
     | undefined;
   if (!queryOptions?.canUseTool) throw new Error('expected sdk query canUseTool');
 
@@ -188,6 +215,7 @@ async function startSession(
     fakeQuery,
     queryPermissionMode: queryOptions.permissionMode,
     querySdkModel: queryOptions.model,
+    queryOptions,
     reviewAutoPermissionAction,
     seen,
     workingDir,
@@ -214,6 +242,10 @@ const SESSION_SUGGESTION = [{ type: 'addRules', destination: 'session', behavior
 afterEach(async () => {
   sdkMock.forkSession.mockReset();
   sdkMock.query.mockReset();
+  imageResizerMock.process.mockReset();
+  imageResizerMock.process.mockImplementation(async (p: string) => p);
+  imageResizerMock.validateBuffer.mockReset();
+  imageResizerMock.validateBuffer.mockResolvedValue(true);
   if (originalClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
   else process.env.CLAUDE_CONFIG_DIR = originalClaudeConfigDir;
   await Promise.all(tempDirs.splice(0).map((d) => fs.rm(d, { recursive: true, force: true })));
@@ -425,6 +457,265 @@ describe('Auto-review wiring: lightweight reviewer controls gray actions', () =>
     await next.handle.close();
   });
 
+  it('uses the new mode while the SDK permission-mode RPC is still pending', async () => {
+    let releasePermissionMode: (() => void) | undefined;
+    const { handle, canUseTool, fakeQuery, seen } = await startSession('auto', {
+      reviewer: vi.fn(async () => ({ verdict: 'allow' as const, reason: 'reviewed' })),
+    });
+    fakeQuery.setPermissionMode.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { releasePermissionMode = resolve; }),
+    );
+
+    const modeChange = handle.setPermissionMode!('ask');
+    await vi.waitFor(() => expect(fakeQuery.setPermissionMode).toHaveBeenCalledWith('default'));
+
+    const result = await canUseTool(
+      'Write',
+      { file_path: '/tmp/rpc-pending-mode.conf' },
+      { toolUseID: 'rpc-pending-mode' },
+    );
+    expect(result.behavior).toBe('allow');
+    expect(seen.filter((request) => request.kind === 'permission')).toHaveLength(1);
+
+    releasePermissionMode!();
+    await modeChange;
+    await handle.close();
+  });
+
+  it('keeps Auto active until a Full access SDK switch succeeds', async () => {
+    let resolveReview: ((value: { verdict: 'block'; reason: string }) => void) | undefined;
+    let rejectPermissionMode: ((reason?: unknown) => void) | undefined;
+    const reviewer = vi.fn(() => new Promise<{ verdict: 'block'; reason: string }>((resolve) => {
+      resolveReview = resolve;
+    }));
+    const { handle, canUseTool, fakeQuery, seen } = await startSession('auto', { reviewer });
+    fakeQuery.setPermissionMode.mockImplementationOnce(
+      () => new Promise<void>((_resolve, reject) => { rejectPermissionMode = reject; }),
+    );
+
+    const pending = canUseTool(
+      'Write',
+      { file_path: '/tmp/rpc-failed-full-access.conf' },
+      { toolUseID: 'rpc-failed-full-access' },
+    );
+    await vi.waitFor(() => expect(reviewer).toHaveBeenCalledOnce());
+
+    const modeChange = handle.setPermissionMode!('bypassPermissions');
+    await vi.waitFor(() => expect(fakeQuery.setPermissionMode).toHaveBeenCalledWith('bypassPermissions'));
+    resolveReview!({ verdict: 'block', reason: 'reviewed' });
+
+    await expect(pending).resolves.toMatchObject({ behavior: 'deny', message: 'reviewed' });
+    expect(permissionRequests(seen)).toHaveLength(0);
+
+    rejectPermissionMode!(new Error('permission transport failed'));
+    await expect(modeChange).rejects.toThrow('permission transport failed');
+    await handle.close();
+  });
+
+  it('retires and fences a Query when Ask supersedes an in-flight Full access switch', async () => {
+    let releaseFullAccess: (() => void) | undefined;
+    const reviewer = vi.fn(async () => ({ verdict: 'block' as const, reason: 'reviewed' }));
+    const { handle, fakeQuery, queryOptions } = await startSession('auto', { reviewer });
+    fakeQuery.setPermissionMode.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { releaseFullAccess = resolve; }),
+    );
+
+    const widening = handle.setPermissionMode!('bypassPermissions');
+    await vi.waitFor(() => expect(fakeQuery.setPermissionMode).toHaveBeenCalledWith('bypassPermissions'));
+    fakeQuery.emit({
+      type: 'system',
+      subtype: 'init',
+      session_id: 'sdk-auto-review',
+      mcp_servers: [],
+    });
+    await vi.waitFor(() => expect(handle.id).toBe('sdk-auto-review'));
+    await expect(handle.setPermissionMode!('ask')).resolves.toBeUndefined();
+    expect(fakeQuery.close).toHaveBeenCalledTimes(1);
+    expect(fakeQuery.setPermissionMode.mock.calls.map(([mode]) => mode)).toEqual([
+      'bypassPermissions',
+    ]);
+
+    const fenceHook = queryOptions.hooks?.PreToolUse?.at(-1)?.hooks[0];
+    if (!fenceHook) throw new Error('expected permission-tightening fence hook');
+    await expect(fenceHook({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: 'touch retired-query-must-not-run' },
+    })).resolves.toMatchObject({
+      hookSpecificOutput: { permissionDecision: 'deny' },
+    });
+
+    releaseFullAccess!();
+    await widening;
+
+    const replacementQuery = createFakeQuery();
+    sdkMock.query.mockReturnValue(replacementQuery);
+    await handle.send({ type: 'user', content: 'Continue under Ask.' });
+    const replacementOptions = sdkMock.query.mock.calls.at(-1)?.[0]?.options as {
+      permissionMode?: string;
+      resume?: string;
+      hooks?: {
+        PreToolUse?: Array<{
+          hooks: Array<(input: Record<string, unknown>) => Promise<Record<string, unknown>>>;
+        }>;
+      };
+    };
+    expect(replacementOptions.permissionMode).toBe('default');
+    expect(replacementOptions.resume).toBe('sdk-auto-review');
+    const replacementFenceHook = replacementOptions.hooks?.PreToolUse?.at(-1)?.hooks[0];
+    if (!replacementFenceHook) throw new Error('expected replacement fence hook');
+    await expect(replacementFenceHook({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: 'pwd' },
+    })).resolves.toEqual({ continue: true });
+    await handle.close();
+  });
+
+  it('retires the Query immediately when Session queues Ask behind Full access', async () => {
+    let releaseFullAccess: (() => void) | undefined;
+    const { agent, handle, fakeQuery, queryOptions, workingDir } = await startSession('auto');
+    fakeQuery.setPermissionMode.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { releaseFullAccess = resolve; }),
+    );
+    const session = new Session({
+      id: 'session-auto-review',
+      agentKind: 'claude-code',
+      workDir: workingDir,
+      handle,
+      capabilities: agent.capabilities,
+      logger: noopLogger(),
+      permissionMode: 'auto',
+    });
+
+    const widening = session.setPermissionMode('bypassPermissions');
+    await vi.waitFor(() => expect(fakeQuery.setPermissionMode).toHaveBeenCalledWith('bypassPermissions'));
+    const tightening = session.setPermissionMode('ask');
+
+    await vi.waitFor(() => expect(fakeQuery.close).toHaveBeenCalledTimes(1));
+    expect(fakeQuery.setPermissionMode.mock.calls.map(([mode]) => mode)).toEqual([
+      'bypassPermissions',
+    ]);
+    const fenceHook = queryOptions.hooks?.PreToolUse?.at(-1)?.hooks[0];
+    if (!fenceHook) throw new Error('expected permission-tightening fence hook');
+    await expect(fenceHook({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: 'touch session-queued-query-must-not-run' },
+    })).resolves.toMatchObject({
+      hookSpecificOutput: { permissionDecision: 'deny' },
+    });
+
+    releaseFullAccess!();
+    await expect(widening).resolves.toBeUndefined();
+    await expect(tightening).resolves.toBeUndefined();
+    expect(session.permissionModeState).toEqual({ mode: 'ask', generation: 1 });
+    await session.close();
+  });
+
+  it('settles a send still in acceptance when Ask retires a pending Full access Query', async () => {
+    let releaseFullAccess: (() => void) | undefined;
+    let releaseResize: ((value: string) => void) | undefined;
+    const { handle, fakeQuery, workingDir } = await startSession('auto');
+    fakeQuery.setPermissionMode.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { releaseFullAccess = resolve; }),
+    );
+    imageResizerMock.process.mockImplementationOnce(
+      () => new Promise<string>((resolve) => { releaseResize = resolve; }),
+    );
+
+    const widening = handle.setPermissionMode!('bypassPermissions');
+    await vi.waitFor(() => expect(fakeQuery.setPermissionMode).toHaveBeenCalledWith('bypassPermissions'));
+    const imagePath = path.join(workingDir, 'permission-race.png');
+    const send = handle.send({ type: 'user', content: [{ type: 'image', path: imagePath }] });
+    await vi.waitFor(() => expect(imageResizerMock.process).toHaveBeenCalledWith(imagePath));
+
+    await expect(handle.setPermissionMode!('ask')).resolves.toBeUndefined();
+    releaseResize!(imagePath);
+    await expect(send).rejects.toThrow('Claude input queue is closed');
+    expect(handle.isTurnRunning?.()).toBe(false);
+
+    releaseFullAccess!();
+    await widening;
+    await handle.close();
+  });
+
+  it('keeps Ask on the replacement when the superseded Full access RPC fails late', async () => {
+    let rejectFullAccess: ((reason?: unknown) => void) | undefined;
+    const { handle, fakeQuery } = await startSession('auto');
+    fakeQuery.setPermissionMode.mockImplementationOnce(
+      () => new Promise<void>((_resolve, reject) => { rejectFullAccess = reject; }),
+    );
+
+    const widening = handle.setPermissionMode!('bypassPermissions');
+    await vi.waitFor(() => expect(fakeQuery.setPermissionMode).toHaveBeenCalledWith('bypassPermissions'));
+    await expect(handle.setPermissionMode!('ask')).resolves.toBeUndefined();
+
+    rejectFullAccess!(new Error('permission transport failed'));
+    await expect(widening).rejects.toThrow('permission transport failed');
+    expect(fakeQuery.setPermissionMode.mock.calls.map(([mode]) => mode)).toEqual([
+      'bypassPermissions',
+    ]);
+    const replacementQuery = createFakeQuery();
+    sdkMock.query.mockReturnValue(replacementQuery);
+    await handle.send({ type: 'user', content: 'Continue after the failed Full access switch.' });
+    const rebuildArgs = sdkMock.query.mock.calls.at(-1)?.[0] as {
+      options: { permissionMode?: string };
+    };
+    expect(rebuildArgs.options.permissionMode).toBe('default');
+    await handle.close();
+  });
+
+  it('keeps Ask when the retired Query close fails', async () => {
+    let releaseFullAccess: (() => void) | undefined;
+    const { handle, fakeQuery } = await startSession('auto');
+    fakeQuery.setPermissionMode.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { releaseFullAccess = resolve; }),
+    );
+    fakeQuery.close.mockRejectedValueOnce(new Error('close failed'));
+
+    const widening = handle.setPermissionMode!('bypassPermissions');
+    await vi.waitFor(() => expect(fakeQuery.setPermissionMode).toHaveBeenCalledWith('bypassPermissions'));
+    await expect(handle.setPermissionMode!('ask')).resolves.toBeUndefined();
+
+    releaseFullAccess!();
+    await widening;
+
+    const replacementQuery = createFakeQuery();
+    sdkMock.query.mockReturnValue(replacementQuery);
+    await handle.send({ type: 'user', content: 'Continue after close failure.' });
+    const rebuildArgs = sdkMock.query.mock.calls.at(-1)?.[0] as {
+      options: { permissionMode?: string };
+    };
+    expect(rebuildArgs.options.permissionMode).toBe('default');
+    await handle.close();
+  });
+
+  it('does not publish Full access from a Query retired while its SDK RPC was pending', async () => {
+    let releaseFullAccess: (() => void) | undefined;
+    const reviewer = vi.fn(async () => ({ verdict: 'block' as const, reason: 'reviewed' }));
+    const { handle, canUseTool, fakeQuery, seen } = await startSession('auto', { reviewer });
+    fakeQuery.setPermissionMode.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { releaseFullAccess = resolve; }),
+    );
+
+    const modeChange = handle.setPermissionMode!('bypassPermissions');
+    await vi.waitFor(() => expect(fakeQuery.setPermissionMode).toHaveBeenCalledWith('bypassPermissions'));
+    await handle.commitRewindFiles?.('user-uuid', 'assistant-uuid');
+
+    releaseFullAccess!();
+    await expect(modeChange).rejects.toThrow('Claude Query changed before Full access was confirmed');
+
+    const pending = canUseTool(
+      'Write',
+      { file_path: '/tmp/retired-query-full-access.conf' },
+      { toolUseID: 'retired-query-full-access' },
+    );
+    await expect(pending).resolves.toMatchObject({ behavior: 'deny', message: 'reviewed' });
+    expect(permissionRequests(seen)).toHaveLength(0);
+    await handle.close();
+  });
+
   it('reviewer allow → proceeds silently without hitting the resolver', async () => {
     const { handle, canUseTool, reviewAutoPermissionAction, seen } = await startSession('auto', {
       reviewVerdict: 'allow',
@@ -590,7 +881,7 @@ describe('Auto-review wiring: reviewer outages surface once per session', () => 
     await handle.close();
   });
 
-  it('stays silent when the model itself blocks the action', async () => {
+  it('notifies once when the model itself blocks the action', async () => {
     const { handle, canUseTool } = await startSession('auto', { reviewVerdict: 'block' });
     const { notices } = startNoticeCollector(handle);
 
@@ -598,8 +889,22 @@ describe('Auto-review wiring: reviewer outages surface once per session', () => 
     expect(result).toMatchObject({ behavior: 'deny', message: 'reviewed' });
     await settle();
 
-    // 模型判定的 block 按 Auto 本意保持静默 —— 只把 reason 喂给模型,不打扰用户。
-    expect(notices).toHaveLength(0);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain('[AUTO_REVIEW_BLOCKED]');
+    await handle.close();
+  });
+
+  it('does not re-arm a blocked notice when the user steers the same turn', async () => {
+    const { handle, canUseTool } = await startSession('auto', { reviewVerdict: 'block' });
+    const { notices } = startNoticeCollector(handle);
+
+    await handle.send({ type: 'user', content: 'Install this package.' });
+    await canUseTool('Bash', { command: 'npm install first-package' }, { toolUseID: 'steer-1' });
+    await handle.steer({ type: 'user', content: 'Use the safer option if possible.' });
+    await canUseTool('Bash', { command: 'npm install second-package' }, { toolUseID: 'steer-2' });
+    await settle();
+
+    expect(notices.filter((notice) => notice.includes('[AUTO_REVIEW_BLOCKED]'))).toHaveLength(1);
     await handle.close();
   });
 
@@ -661,11 +966,226 @@ describe('Auto-review wiring: reviewer outages surface once per session', () => 
     await handle.close();
   });
 
-  it('re-arms the notice after the user changes the permission mode', async () => {
+  it('notifies when Claude native Auto reports permission denials in its result', async () => {
+    const { handle, fakeQuery, queryPermissionMode } = await startSession('auto', {
+      providerId: 'anthropic',
+      authSource: 'oauth',
+    });
+    expect(queryPermissionMode).toBe('auto');
+    const events: Array<{ type: string; data: unknown }> = [];
+    void (async () => {
+      for await (const event of handle.events()) {
+        events.push({ type: event.type, data: event.data });
+      }
+    })().catch(() => {
+      /* 队列在 teardown 时被丢弃,不是测试失败 */
+    });
+
+    fakeQuery.emit({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      duration_ms: 1,
+      duration_api_ms: 1,
+      num_turns: 1,
+      total_cost_usd: 0,
+      usage: { input_tokens: 0, output_tokens: 0 },
+      modelUsage: {},
+      permission_denials: [{ tool_name: 'Bash', tool_use_id: 'native-denial', tool_input: {} }],
+    });
+    await settle();
+
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'error',
+      data: expect.objectContaining({ message: expect.stringContaining('[AUTO_REVIEW_BLOCKED]') }),
+    }));
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'done',
+      data: expect.objectContaining({ autoReviewBlocked: true }),
+    }));
+    await handle.close();
+  });
+
+  it('does not treat permission denials after switching away from Auto as native Auto blocks', async () => {
+    const { handle, fakeQuery } = await startSession('auto', {
+      providerId: 'anthropic',
+      authSource: 'oauth',
+    });
+    const events: Array<{ type: string; data: unknown }> = [];
+    void (async () => {
+      for await (const event of handle.events()) events.push({ type: event.type, data: event.data });
+    })();
+    await handle.setPermissionMode?.('ask');
+    fakeQuery.emit({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      duration_ms: 1,
+      duration_api_ms: 1,
+      num_turns: 1,
+      total_cost_usd: 0,
+      usage: { input_tokens: 0, output_tokens: 0 },
+      modelUsage: {},
+      permission_denials: [{ tool_name: 'Bash', tool_use_id: 'manual-denial', tool_input: {} }],
+    });
+    await settle();
+    expect(events.some((event) =>
+      event.type === 'error'
+      && String((event.data as { message?: unknown }).message).includes('[AUTO_REVIEW_BLOCKED]'),
+    )).toBe(false);
+    await handle.close();
+  });
+
+  it('reports native Auto denials after switching an existing Query from Default to Auto', async () => {
+    const { handle, fakeQuery, queryPermissionMode } = await startSession('default', {
+      providerId: 'anthropic',
+      authSource: 'oauth',
+    });
+    expect(queryPermissionMode).toBe('default');
+    const events: Array<{ type: string; data: unknown }> = [];
+    void (async () => {
+      for await (const event of handle.events()) events.push({ type: event.type, data: event.data });
+    })();
+
+    await handle.setPermissionMode?.('auto');
+    expect(fakeQuery.setPermissionMode).toHaveBeenCalledWith('auto');
+    fakeQuery.emit({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      duration_ms: 1,
+      duration_api_ms: 1,
+      num_turns: 1,
+      total_cost_usd: 0,
+      usage: { input_tokens: 0, output_tokens: 0 },
+      modelUsage: {},
+      permission_denials: [{ tool_name: 'Bash', tool_use_id: 'switched-auto-denial', tool_input: {} }],
+    });
+    await settle();
+
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'error',
+      data: expect.objectContaining({ message: expect.stringContaining('[AUTO_REVIEW_BLOCKED]') }),
+    }));
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'done',
+      data: expect.objectContaining({ autoReviewBlocked: true }),
+    }));
+    await handle.close();
+  });
+
+  it('does not track native Auto when the runtime switch fails', async () => {
+    const { handle, fakeQuery } = await startSession('default', {
+      providerId: 'anthropic',
+      authSource: 'oauth',
+      rejectPermissionModeChange: true,
+    });
+    const events: Array<{ type: string; data: unknown }> = [];
+    void (async () => {
+      for await (const event of handle.events()) events.push({ type: event.type, data: event.data });
+    })();
+
+    await expect(handle.setPermissionMode?.('auto')).rejects.toThrow('permission transport failed');
+    fakeQuery.emit({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      duration_ms: 1,
+      duration_api_ms: 1,
+      num_turns: 1,
+      total_cost_usd: 0,
+      usage: { input_tokens: 0, output_tokens: 0 },
+      modelUsage: {},
+      permission_denials: [{ tool_name: 'Bash', tool_use_id: 'failed-auto-switch', tool_input: {} }],
+    });
+    await settle();
+
+    expect(events.some((event) =>
+      event.type === 'error'
+      && String((event.data as { message?: unknown }).message).includes('[AUTO_REVIEW_BLOCKED]'),
+    )).toBe(false);
+    await handle.close();
+  });
+
+  it('still reports the current Auto denial when Plan is armed for the next turn', async () => {
+    const { handle, fakeQuery } = await startSession('auto', {
+      providerId: 'anthropic',
+      authSource: 'oauth',
+    });
+    const events: Array<{ type: string; data: unknown }> = [];
+    void (async () => {
+      for await (const event of handle.events()) events.push({ type: event.type, data: event.data });
+    })();
+
+    await handle.send({ type: 'user', content: 'Run this in Auto mode.' });
+    await handle.setPlanMode?.(true);
+    fakeQuery.emit({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      duration_ms: 1,
+      duration_api_ms: 1,
+      num_turns: 1,
+      total_cost_usd: 0,
+      usage: { input_tokens: 0, output_tokens: 0 },
+      modelUsage: {},
+      permission_denials: [{ tool_name: 'Bash', tool_use_id: 'current-auto-denial', tool_input: {} }],
+    });
+    await settle();
+
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'error',
+      data: expect.objectContaining({ message: expect.stringContaining('[AUTO_REVIEW_BLOCKED]') }),
+    }));
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'done',
+      data: expect.objectContaining({ autoReviewBlocked: true }),
+    }));
+    await handle.close();
+  });
+
+  it('ignores a native Auto denial drained from a rewound Query', async () => {
+    const { handle, fakeQuery } = await startSession('auto', {
+      providerId: 'anthropic',
+      authSource: 'oauth',
+    });
+    const events: Array<{ type: string; data: unknown }> = [];
+    void (async () => {
+      for await (const event of handle.events()) events.push({ type: event.type, data: event.data });
+    })();
+
+    await handle.commitRewindFiles?.('user-uuid', 'assistant-uuid');
+    const replacementQuery = createFakeQuery();
+    sdkMock.query.mockReturnValue(replacementQuery);
+    await handle.send({ type: 'user', content: 'Start the replacement turn.' });
+
+    // The old Query may still drain buffered provider output after rewind.
+    // It must remain silent and must not consume the replacement turn's
+    // once-per-turn Auto block notice.
+    fakeQuery.emit({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      duration_ms: 1,
+      duration_api_ms: 1,
+      num_turns: 1,
+      total_cost_usd: 0,
+      usage: { input_tokens: 0, output_tokens: 0 },
+      modelUsage: {},
+      permission_denials: [{ tool_name: 'Bash', tool_use_id: 'stale-denial', tool_input: {} }],
+    });
+    await settle();
+
+    expect(events.some((event) =>
+      event.type === 'error'
+      && String((event.data as { message?: unknown }).message).includes('[AUTO_REVIEW_BLOCKED]'),
+    )).toBe(false);
+    await handle.close();
+  });
+
+  it('does not re-arm a blocked notice after an in-flight permission-mode change', async () => {
     const { handle, canUseTool } = await startSession('auto', {
-      reviewer: async () => {
-        throw new Error('reviewer offline');
-      },
+      reviewVerdict: 'block',
       attachResolver: false,
     });
     const { notices } = startNoticeCollector(handle);
@@ -674,10 +1194,15 @@ describe('Auto-review wiring: reviewer outages surface once per session', () => 
     await settle();
     expect(notices).toHaveLength(1);
 
-    // 用户自己动过档位之后又回到 Auto、又不可用 → 有权再看到一次。
+    // 同一轮切档不应清除“每轮一次”的 blocked 提示去重状态。
     await handle.setPermissionMode?.('ask');
     await handle.setPermissionMode?.('auto');
     await canUseTool('Write', { file_path: '/tmp/d.conf' }, { toolUseID: 'n5' });
+    await settle();
+    expect(notices).toHaveLength(1);
+
+    await handle.send({ type: 'user', content: 'Start a new turn.' });
+    await canUseTool('Write', { file_path: '/tmp/e.conf' }, { toolUseID: 'n6' });
     await settle();
     expect(notices).toHaveLength(2);
     await handle.close();

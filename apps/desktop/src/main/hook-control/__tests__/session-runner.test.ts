@@ -88,6 +88,7 @@ vi.mock('electron', () => ({
 vi.mock('@cindy/maker-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@cindy/maker-core')>();
   return {
+    isAutoReviewBlockedNotice: actual.isAutoReviewBlockedNotice,
     isAutoReviewUnavailableNotice: actual.isAutoReviewUnavailableNotice,
     isTerminalAgentErrorEvent: actual.isTerminalAgentErrorEvent,
     parseOverloadError: actual.parseOverloadError,
@@ -2696,7 +2697,14 @@ describe('extractToolResultImageUrls 的兜底账本回落(xdt_media_produced)',
 
 describe('watchContinuation: 观察桌面端续跑并回流', () => {
   /** 不自动 done 的 fake session(测试手动驱动事件流)。 */
-  function makeManualSession(id: string) {
+  function makeManualSession(
+    id: string,
+    continuation?: { id: number; state: 'awaiting' | 'active' | 'cancelled' },
+  ) {
+    const continuationListeners = new Set<(
+      continuationId: number,
+      state: 'awaiting' | 'active' | 'cancelled',
+    ) => void>();
     return {
       ...makePermissionModeFake(),
       id,
@@ -2712,6 +2720,15 @@ describe('watchContinuation: 观察桌面端续跑并回流', () => {
         return () => {
           h.statusCbs.delete(id);
         };
+      },
+      beginTurnContinuationWait: (continuationId?: number) =>
+        continuation && continuationId === continuation.id ? continuation.state : null,
+      onTurnContinuationChange: (listener: (
+        continuationId: number,
+        state: 'awaiting' | 'active' | 'cancelled',
+      ) => void) => {
+        continuationListeners.add(listener);
+        return () => continuationListeners.delete(listener);
       },
     };
   }
@@ -2773,6 +2790,63 @@ describe('watchContinuation: 观察桌面端续跑并回流', () => {
 
     await expect(observer.finished).resolves.toBeUndefined();
     expect(observer.finalText()).toBe('确认后结论。');
+  });
+
+  it('Claude 原生 Auto 的终态拒绝会保留在官方 hook 最终正文', async () => {
+    const session = makeManualSession('sess-native-auto-blocked');
+    const observer = observeHookTurn(session as never, {
+      onSilentStopSettled: () => () => {},
+      log,
+    });
+    const cb = h.eventCbs.get('sess-native-auto-blocked')!;
+    cb({ type: 'text', data: { text: '安全范围内的结果。', isFinal: true } });
+    cb({ type: 'done', data: { autoReviewBlocked: true } });
+
+    await expect(observer.finished).resolves.toBeUndefined();
+    expect(observer.finalText()).toContain('安全范围内的结果。');
+    expect(observer.finalText()).toContain('自动审批已阻止');
+    expect(observer.finalText()).toContain('默认权限');
+  });
+
+  it('Claude 原生 Auto 的拒绝标记跨 continuation 保留到最终 hook 正文', async () => {
+    const continuation: { id: number; state: 'awaiting' | 'active' | 'cancelled' } = {
+      id: 17,
+      state: 'awaiting',
+    };
+    const session = makeManualSession('sess-native-auto-continuation', continuation);
+    const observer = observeHookTurn(session as never, {
+      onSilentStopSettled: () => () => {},
+      log,
+    });
+    const cb = h.eventCbs.get('sess-native-auto-continuation')!;
+    cb({ type: 'text', data: { text: '前半结果。', isFinal: true } });
+    cb({ type: 'done', data: { autoReviewBlocked: true }, turnContinuationId: continuation.id });
+    await flush();
+    continuation.state = 'active';
+    cb({ type: 'text', data: { text: '最终结果。', isFinal: true } });
+    cb({ type: 'done', data: {} });
+
+    await expect(observer.finished).resolves.toBeUndefined();
+    expect(observer.finalText()).toContain('自动审批已阻止');
+  });
+
+  it('terminal error 先于 done 时仍保留 Auto 拦截说明', async () => {
+    const session = makeManualSession('sess-native-auto-terminal-error');
+    const observer = observeHookTurn(session as never, {
+      onSilentStopSettled: () => () => {},
+      log,
+    });
+    const cb = h.eventCbs.get('sess-native-auto-terminal-error')!;
+    cb({ type: 'text', data: { text: '部分结果。', isFinal: true } });
+    cb({
+      type: 'error',
+      data: { message: '[AUTO_REVIEW_BLOCKED] fallback', isTerminal: false },
+    });
+    cb({ type: 'error', data: { message: 'provider failed', isTerminal: true } });
+
+    await expect(observer.finished).rejects.toThrow('自动审批已阻止');
+    expect(observer.finalText()).toContain('自动审批已阻止');
+    expect(observer.finalText()).toContain('默认权限');
   });
 
   it('会话不在进程里 -> 立刻 onAbandon(dispatcher 会把记账还回去), 撤销函数不炸', () => {

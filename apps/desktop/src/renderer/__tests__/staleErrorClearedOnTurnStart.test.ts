@@ -66,6 +66,7 @@ vi.mock('@/lib/composerDraftStore', () => ({
 }));
 
 import { makerChatStore } from '@/lib/makerChatStore';
+import { i18n } from '@/i18n';
 
 const SESSION_ID = 'stale-error-turn-start';
 
@@ -159,6 +160,98 @@ describe('残留终态 error 在新 turn 启动时清除', () => {
     // 本轮成功结束: running→stopped 判定读到的 error 为空 → done 而非「执行失败」。
     emitStatus({ isRunning: false, status: 'Done', contextTokens: 0, contextWindow: 0 });
     expect(makerChatStore.hasSessionTerminalError(SESSION_ID)).toBe(false);
+  });
+
+  it('Claude 原生 Auto 的 done marker 在终态后保留本地化提示,下一轮再清除', () => {
+    makerChatStore.__applyStreamEventForTest(SESSION_ID, {
+      sessionId: SESSION_ID,
+      type: 'done',
+      source: 'claude-code',
+      data: { autoReviewBlocked: true },
+    });
+    const afterDone = makerChatStore.getSnapshot(SESSION_ID);
+    expect(afterDone.agentStatus.isRunning).toBe(false);
+    expect(afterDone.recoverableError).toBe(i18n.t('chat.remoteError.AUTO_REVIEW_BLOCKED'));
+
+    makerChatStore.__applyStatusUpdateForTest(SESSION_ID, {
+      sessionId: SESSION_ID,
+      status: 'Working',
+      isRunning: true,
+      tokenUsage: 0,
+      contextTokens: 0,
+      contextWindow: 0,
+    });
+    const nextTurn = makerChatStore.getSnapshot(SESSION_ID);
+    expect(nextTurn.recoverableError).toBeNull();
+  });
+
+  it('silent-stop 的 done marker 在自动续跑收口后仍保留', () => {
+    makerChatStore.__applyStreamEventForTest(SESSION_ID, {
+      sessionId: SESSION_ID,
+      type: 'done',
+      source: 'claude-code',
+      data: { silentStop: true, autoReviewBlocked: true },
+    });
+    expect(makerChatStore.getSnapshot(SESSION_ID).autoReviewBlocked).toBe(true);
+    makerChatStore.__applyStreamEventForTest(SESSION_ID, {
+      sessionId: SESSION_ID,
+      type: 'done',
+      source: 'claude-code',
+      data: {},
+    });
+    expect(makerChatStore.getSnapshot(SESSION_ID).recoverableError).toBe(
+      i18n.t('chat.remoteError.AUTO_REVIEW_BLOCKED'),
+    );
+  });
+
+  it('非终止 marker 在无 done 的终态错误后仍可见,下一轮再清除', () => {
+    makerChatStore.__applyStreamEventForTest(SESSION_ID, {
+      sessionId: SESSION_ID,
+      type: 'error',
+      source: 'codex',
+      data: {
+        message: '[AUTO_REVIEW_BLOCKED] fallback',
+        isTerminal: false,
+      },
+    });
+    const afterNotice = makerChatStore.getSnapshot(SESSION_ID);
+    const notice = i18n.t('chat.remoteError.AUTO_REVIEW_BLOCKED');
+    expect(afterNotice.autoReviewBlocked).toBe(true);
+    expect(afterNotice.recoverableError).toBe(notice);
+
+    makerChatStore.__applyStreamEventForTest(SESSION_ID, {
+      sessionId: SESSION_ID,
+      type: 'error',
+      source: 'codex',
+      data: { message: 'capacity exhausted', isTerminal: true },
+    });
+    const afterTerminalError = makerChatStore.getSnapshot(SESSION_ID);
+    expect(afterTerminalError.error).toContain('capacity exhausted');
+    expect(afterTerminalError.error).toContain(notice);
+    expect(afterTerminalError.autoReviewBlocked).toBe(true);
+
+    makerChatStore.__applyStatusUpdateForTest(SESSION_ID, {
+      sessionId: SESSION_ID,
+      status: 'Done',
+      isRunning: false,
+      tokenUsage: 0,
+      contextTokens: 0,
+      contextWindow: 0,
+    });
+    expect(makerChatStore.getSnapshot(SESSION_ID).error).toContain(notice);
+
+    makerChatStore.__applyStatusUpdateForTest(SESSION_ID, {
+      sessionId: SESSION_ID,
+      status: 'Working',
+      isRunning: true,
+      tokenUsage: 0,
+      contextTokens: 0,
+      contextWindow: 0,
+    });
+    const nextTurn = makerChatStore.getSnapshot(SESSION_ID);
+    expect(nextTurn.autoReviewBlocked).toBe(false);
+    expect(nextTurn.error).toBeNull();
+    expect(nextTurn.recoverableError).toBeNull();
   });
 
   it('skipTurnReset 的 side-channel running 信号不清 error(banner 保留)', () => {

@@ -48,6 +48,7 @@ import {
 } from './cindy-subagent-source.js';
 import { normalizePiToolForAutoReview } from './auto-review-policy.js';
 import {
+  createAutoReviewBlockedNotice,
   createAutoReviewUnavailableNotice,
   extractAutoReviewUserIntent,
   resolveAutoReviewDecision,
@@ -1190,11 +1191,11 @@ export class PiAgent extends BaseAgent {
     const setAutoReviewIntent = (content: UserMessage['content']): void => {
       currentAutoReviewIntent = extractAutoReviewUserIntent(content);
       autoReviewDecisionCache.clear();
-    // 每条新用户消息 = 新一轮,提示重新武装。ErrorBanner 那份只活到下一条非 error 事件
-    // (renderer 的 handleStreamEvent 会清 recoverableError),所以「整个会话只说一次」
-    // 会让用户在后续轮次里完全看不到;改为每轮至多一条 —— 不刷屏,又保证每一轮遇到时
-    // 都有机会看见。持久呈现需要一条真正的会话级 notice 通道,见 issue 外推。
+    };
+    // 同轮 steer 仅更新审核意图，不得重复武装一次性提示。
+    const resetAutoReviewNoticesForNewTurn = (): void => {
       autoReviewUnavailableNotice.reset();
+      autoReviewBlockedNotice.reset();
     };
     /**
      * 挂起的权限卡登记表 —— 档位切换 / 会话关闭时必须能把它们强制 settle 并让 UI 收卡,
@@ -1240,6 +1241,14 @@ export class PiAgent extends BaseAgent {
     // 「自动审核不可用」的会话级一次性提示(issue #1574);与 Claude / Codex 同口径,走既有的
     // 非终止 error 事件 + `[CODE]` 约定,不新增事件类型。
     const autoReviewUnavailableNotice = createAutoReviewUnavailableNotice((message) => {
+      queue.push({
+        type: 'error',
+        data: { message, isTerminal: false },
+        source: 'pi',
+      });
+    });
+    const autoReviewBlockedNotice = createAutoReviewBlockedNotice((message) => {
+      ctx.autoReviewBlockedForTurn = true;
       queue.push({
         type: 'error',
         data: { message, isTerminal: false },
@@ -1404,6 +1413,7 @@ export class PiAgent extends BaseAgent {
               readRoots: [opts.workingDir, ...mutableExtraDirs],
               reviewAutoAction,
               notifyAutoReviewUnavailable: () => autoReviewUnavailableNotice.notify(),
+              notifyAutoReviewBlocked: () => autoReviewBlockedNotice.notify(),
               registeredMcpServerNames,
               registerPendingPrompt,
               turnPermissionPolicy: activeTurnPermissionPolicy,
@@ -1933,6 +1943,8 @@ export class PiAgent extends BaseAgent {
       async send(message: UserMessage, sendOpts?: SendOptions): Promise<void> {
         rejectIfCancelled(sendOpts, 'send');
         if (sendOpts) handle.validateSendOptions?.(sendOpts);
+        resetAutoReviewNoticesForNewTurn();
+        ctx.autoReviewBlockedForTurn = false;
         // 本轮策略覆盖:无策略显式清 null,不继承上一轮渠道策略(§7.2.5);内部续跑
         // (plan 审批实施轮 / 自动继续)不经 send,仍读这份闭包值继承(§7.10)。
         // provider 接受前任何失败都必须撤销,避免"任务显示已开始、实际未启动"却残留策略。
@@ -2592,6 +2604,8 @@ export class PiAgent extends BaseAgent {
       reviewAutoAction: (action: ReviewableAction) => Promise<AutoReviewDecision>;
       /** 审阅器不可用时的会话级一次性提示;去重与重置由会话侧持有(issue #1574)。 */
       notifyAutoReviewUnavailable: () => void;
+      /** 审阅器明确拦截操作时的会话级一次性提示;去重与重置由会话侧持有。 */
+      notifyAutoReviewBlocked: () => void;
       /** 本会话实际注册过的桥接 MCP server 名;MCP 归属判定只认这批(防冒名顶替)。 */
       registeredMcpServerNames: ReadonlySet<string>;
       sessionId: string;
@@ -2681,6 +2695,7 @@ export class PiAgent extends BaseAgent {
         readRoots,
         reviewAutoAction,
         notifyAutoReviewUnavailable,
+        notifyAutoReviewBlocked,
         registeredMcpServerNames,
         registerPendingPrompt,
         turnPermissionPolicy,
@@ -2949,12 +2964,12 @@ export class PiAgent extends BaseAgent {
             return;
           }
           if (decision.verdict === 'block') {
-            // 模型判定动作有更安全的做法 —— 按 Auto 本意保持静默。
-            // (审阅器故障已在 resolveAutoReviewDecision 降级成 ask,不会走到这里。)
+            // 保持 Auto 的 fail-closed 语义，但明确告诉用户这是自动审核拦截。
             this.deps.logger.debug('pi auto-review blocked tool call', {
               toolName,
               reason: decision.reason,
             });
+            notifyAutoReviewBlocked();
           }
           proc.send({
             type: 'extension_ui_response',

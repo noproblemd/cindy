@@ -22,13 +22,19 @@
  */
 
 import type { AgentEvent, TurnContinuationState } from '@cindy/maker-core';
-import { isTerminalAgentErrorEvent } from '@cindy/maker-core';
+import {
+  isAutoReviewBlockedNotice,
+  isTerminalAgentErrorEvent,
+} from '@cindy/maker-core';
 
 import {
   createTurnPresenter,
   type ProgressBodyMode,
 } from '../im/shared/turnPresenter.js';
-import { overloadFailureNotice } from '../im/shared/turnRetryNotice.js';
+import {
+  autoReviewBlockedFinalNotice,
+  overloadFailureNotice,
+} from '../im/shared/turnRetryNotice.js';
 
 /*
  * ── 为什么这里**没有**整轮静默兜底 ──────────────────────────────────────────
@@ -151,6 +157,25 @@ export function observeHookTurn(
     onProgress,
     progressBodyMode,
   });
+  let autoReviewBlocked = false;
+
+  const retainAutoReviewBlockedMarker = (ev: AgentEvent): void => {
+    if (ev.type !== 'error' && ev.type !== 'done') return;
+    const data = ev.data as {
+      message?: unknown;
+      autoReviewBlocked?: unknown;
+    } | null | undefined;
+    autoReviewBlocked =
+      autoReviewBlocked
+      || data?.autoReviewBlocked === true
+      || (ev.type === 'error' && isAutoReviewBlockedNotice(data?.message));
+  };
+
+  const appendAutoReviewBlockedNotice = (body: string): string => {
+    if (!autoReviewBlocked) return body;
+    const notice = autoReviewBlockedFinalNotice();
+    return body.includes(notice) ? body : `${body}\n\n> ⚠️ ${notice}`;
+  };
 
   let stopListening: (() => void) | undefined;
   const finished = new Promise<void>((resolve, reject) => {
@@ -189,7 +214,7 @@ export function observeHookTurn(
     const failTurn = (err: Error): void => {
       notifyTurnTerminal();
       teardown();
-      reject(err);
+      reject(new Error(appendAutoReviewBlockedNotice(err.message)));
     };
     // 会话已死(见 ObservableSession.onStatusChange)。终态事件永远不会来了,
     // 按失败收口 —— 已累积的正文不足以判定这一轮真的完成了。
@@ -198,6 +223,7 @@ export function observeHookTurn(
       failTurn(new Error(`hook turn session ended without a terminal event (${status})`));
     });
     const off = session.onEvent((ev: AgentEvent) => {
+      retainAutoReviewBlockedMarker(ev);
       if (ev.type === 'text') {
         // 正文累积(isFinal 逐条契约 / 定稿段按消息切开 / fallbackTail 自成段 /
         // uuid 缺失退 requestId)都在 presenter 的 finalized-segments 策略里。
@@ -240,6 +266,9 @@ export function observeHookTurn(
         return;
       }
       if (ev.type === 'done') {
+        autoReviewBlocked =
+          autoReviewBlocked ||
+          (ev.data as { autoReviewBlocked?: unknown } | null | undefined)?.autoReviewBlocked === true;
         if ((ev.data as { silentStop?: boolean } | null | undefined)?.silentStop === true) {
           pendingSettleUnsub?.();
           pendingSettleUnsub = onSilentStopSettled(session.id, (_sid, reason) => {
@@ -337,7 +366,10 @@ export function observeHookTurn(
       return presenter.wholeText();
     },
     finalText(): string {
-      return presenter.finalText();
+      const body = presenter.finalText();
+      return autoReviewBlocked
+        ? appendAutoReviewBlockedNotice(body || `> ⚠️ ${autoReviewBlockedFinalNotice()}`)
+        : body;
     },
   };
 }

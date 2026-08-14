@@ -119,6 +119,7 @@ import { normalizeBuiltinToolForAutoReview } from './auto-review-policy.js';
 import {
   composeAutoReviewIntentWithApprovedPlan,
   composeAutoReviewIntentWithClarification,
+  createAutoReviewBlockedNotice,
   createAutoReviewUnavailableNotice,
   extractAutoReviewUserIntent,
   resolveAutoReviewDecision,
@@ -1499,7 +1500,10 @@ export class ClaudeCodeAgent extends BaseAgent {
         },
       };
     };
-    const localClaudeHooks = reviewMode
+    type PermissionTighteningFence = { active: boolean };
+    const buildLocalClaudeHooks = (
+      permissionTighteningFence: PermissionTighteningFence,
+    ) => reviewMode
       ? { PreToolUse: [{ hooks: [reviewReadOnlyHook] }] }
       : mergeClaudeHookSets(
           buildClaudeLocalToolGuardHooks(
@@ -1524,6 +1528,24 @@ export class ClaudeCodeAgent extends BaseAgent {
           // still runs for send_to_lead after those hooks and denies descendants.
           buildClaudeOrcaCallerProvenanceHooks(),
           this.deps.claudeHooks,
+          {
+            // Full access skips canUseTool, but PreToolUse hooks still run. Keep
+            // this fence last so no later matching hook can overwrite its deny.
+            // It is activated before closing the retired Query, covering the
+            // uncancellable control RPC's remaining lifetime.
+            PreToolUse: [{ hooks: [async () => {
+              if (!permissionTighteningFence.active) return { continue: true };
+              return {
+                continue: true,
+                hookSpecificOutput: {
+                  hookEventName: 'PreToolUse',
+                  permissionDecision: 'deny',
+                  permissionDecisionReason:
+                    'Cindy changed to a stricter permission mode. Retry this action on the resumed turn.',
+                },
+              };
+            }] }],
+          },
         );
     const deniedCapabilityRoute = (toolName: string) => {
       const route = findClaudeMcpCapabilityRoute(
@@ -1835,7 +1857,7 @@ export class ClaudeCodeAgent extends BaseAgent {
             eventQueue.push({ type: 'plan_mode_changed', data: { enabled: false }, source: 'claude-code' });
           }
           sdkInPlanMode = false;
-          void q.setPermissionMode(effectiveSdkPermissionMode()).catch((e) => {
+          void setQuerySdkPermissionMode(q, effectiveSdkPermissionMode()).catch((e) => {
             log.warn('post-plan-approval setPermissionMode failed', { error: String(e) });
           });
         }
@@ -1918,8 +1940,9 @@ export class ClaudeCodeAgent extends BaseAgent {
         } else if (!turnPolicyForcePrompt && autoDecision.verdict === 'allow') {
           return { behavior: 'allow', updatedInput: input };
         } else if (!turnPolicyForcePrompt && autoDecision.verdict === 'block') {
-          // 模型判定动作有更安全的做法 —— 按 Auto 本意保持静默,只把 reason 喂给模型。
-          // (审阅器故障已在 resolveAutoReviewDecision 降级成 ask,不会走到这条分支。)
+          // 保持 Auto 的 fail-closed 语义，但明确告诉用户这是审核决定；原始 reason
+          // 仍只给 Agent 选择更安全的替代方案，不当作用户可见产品文案。
+          autoReviewBlockedNotice.notify();
           return {
             behavior: 'deny',
             message: autoDecision.reason ?? 'Cindy Auto Review blocked this action. Choose a safer alternative.',
@@ -2077,6 +2100,7 @@ export class ClaudeCodeAgent extends BaseAgent {
     let mutableAutoReviewCredentialMode = effectiveCredentialMode;
     let nativeAutoReviewUnavailable = false;
     let currentAutoReviewIntent = '';
+    let autoReviewBlockedForTurn = false;
     const autoReviewDecisionCache = new Map<string, Promise<AutoReviewDecision>>();
     // Claude's native OAuth Auto classifier bypasses canUseTool entirely. Once a host MCP
     // is registered, that would also bypass Cindy's trusted-server and prompt policies,
@@ -2091,15 +2115,23 @@ export class ClaudeCodeAgent extends BaseAgent {
     const setAutoReviewIntent = (content: UserMessage['content']): void => {
       currentAutoReviewIntent = extractAutoReviewUserIntent(content);
       autoReviewDecisionCache.clear();
-    // 每条新用户消息 = 新一轮,提示重新武装。ErrorBanner 那份只活到下一条非 error 事件
-    // (renderer 的 handleStreamEvent 会清 recoverableError),所以「整个会话只说一次」
-    // 会让用户在后续轮次里完全看不到;改为每轮至多一条 —— 不刷屏,又保证每一轮遇到时
-    // 都有机会看见。持久呈现需要一条真正的会话级 notice 通道,见 issue 外推。
+    };
+    // steer、澄清和计划批准也会更新 intent，但仍在同一 turn；只有新 send 才重置提示。
+    const resetAutoReviewNoticesForNewTurn = (): void => {
       autoReviewUnavailableNotice.reset();
+      autoReviewBlockedNotice.reset();
     };
     // 「自动审核不可用」的会话级一次性提示(issue #1574)。走既有的非终止 error 事件 +
     // `[CODE]` 约定,不新增事件类型;逐条提示会把 Auto 退化成比 Ask 更烦的东西,所以去重。
     const autoReviewUnavailableNotice = createAutoReviewUnavailableNotice((message) => {
+      eventQueue.push({
+        type: 'error',
+        data: { message, isTerminal: false },
+        source: 'claude-code',
+      });
+    });
+    const autoReviewBlockedNotice = createAutoReviewBlockedNotice((message) => {
+      autoReviewBlockedForTurn = true;
       eventQueue.push({
         type: 'error',
         data: { message, isTerminal: false },
@@ -2136,6 +2168,19 @@ export class ClaudeCodeAgent extends BaseAgent {
       : null;
     let mutableEffort: Effort = opts.effort ?? 'high';
     let mutablePermissionMode: PermissionMode = reviewMode ? 'ask' : opts.permissionMode ?? 'default';
+    // 收紧权限时先更新本地事实源，让异步 reviewer 立即看到 Ask 等新约束；切到
+    // Full access 则必须等 SDK 控制 RPC 成功后才发布，避免失败的放宽请求先行放过工具。
+    // 代次用于阻止较早 RPC 的迟到结果覆盖更新的用户意图。
+    let permissionModeWriteGeneration = 0;
+    // A Full access control request cannot be cancelled once the SDK has started
+    // processing it. If a stricter request supersedes it, retire that Query so
+    // the transient bypass mode can never execute another tool; the next send
+    // rebuilds from the latest product permission mode.
+    const pendingFullAccessPermissionQueryCounts = new WeakMap<Query, number>();
+    const queryPermissionTighteningFences = new WeakMap<
+      Query,
+      PermissionTighteningFence
+    >();
     // 计划模式(与 permissionMode 正交, **一次性选择**): mutablePlanMode 是 UI 勾选的
     // "武装"态 —— send 消耗它并立即 emit plan_mode_changed(false) 让勾选熄灭;
     // 本轮 plan turn 由 planTurnActive 承载(SDK 保持 plan 档): ExitPlanMode 批准
@@ -2160,11 +2205,63 @@ export class ClaudeCodeAgent extends BaseAgent {
      */
     const effectiveSdkPermissionMode = (): SdkPermissionMode =>
       mutablePlanMode || planTurnActive ? 'plan' : toSdkPermissionMode(mutablePermissionMode);
-    // Only queries that actually started in native Auto need the post-init
-    // downgrade. A host MCP can already have made a query start in `default`;
-    // retrying that no-op and treating a transport failure as fatal would close
-    // an otherwise safe session.
+    // Track the Query's successfully applied SDK mode, not only its construction
+    // mode. Runtime Default <-> Auto switches reuse the same Query, and native
+    // Auto bypasses canUseTool, so result-level denial handling must follow the
+    // Query's current mode.
     const nativeAutoQueries = new WeakSet<Query>();
+    const queryConfirmedSdkPermissionModes = new WeakMap<Query, SdkPermissionMode>();
+    const recordQuerySdkPermissionMode = (
+      query: Query,
+      mode: SdkPermissionMode,
+    ): void => {
+      queryConfirmedSdkPermissionModes.set(query, mode);
+      if (mode === 'auto') nativeAutoQueries.add(query);
+      else nativeAutoQueries.delete(query);
+    };
+    // SDK 权限控制请求按 Query 串行提交。否则较早的 Full access RPC 若比后来的
+    // Ask/Auto 更晚完成，会把 SDK 最终档位反向覆盖回 bypassPermissions；本地的
+    // generation guard 只能阻止状态发布，无法撤销已乱序落到 SDK 的控制请求。
+    // 按 Query 分链，避免已退役 Query 的慢请求阻塞 replacement Query。
+    const queryPermissionModeWriteChains = new WeakMap<Query, Promise<void>>();
+    const hasPendingFullAccessPermissionWrite = (query: Query): boolean =>
+      (pendingFullAccessPermissionQueryCounts.get(query) ?? 0) > 0;
+    const setQuerySdkPermissionMode = async (
+      query: Query,
+      mode: SdkPermissionMode,
+    ): Promise<void> => {
+      const widensToFullAccess = mode === 'bypassPermissions';
+      if (widensToFullAccess) {
+        pendingFullAccessPermissionQueryCounts.set(
+          query,
+          (pendingFullAccessPermissionQueryCounts.get(query) ?? 0) + 1,
+        );
+      }
+      const previousWrite = queryPermissionModeWriteChains.get(query) ?? Promise.resolve();
+      const operation = previousWrite.catch(() => undefined).then(async () => {
+        await query.setPermissionMode(mode);
+        recordQuerySdkPermissionMode(query, mode);
+      });
+      queryPermissionModeWriteChains.set(
+        query,
+        operation.then(
+          () => undefined,
+          () => undefined,
+        ),
+      );
+      try {
+        await operation;
+      } finally {
+        if (widensToFullAccess) {
+          const remaining = (pendingFullAccessPermissionQueryCounts.get(query) ?? 1) - 1;
+          if (remaining > 0) {
+            pendingFullAccessPermissionQueryCounts.set(query, remaining);
+          } else {
+            pendingFullAccessPermissionQueryCounts.delete(query);
+          }
+        }
+      }
+    };
 
     /**
      * **本次 turn** 目标 SDK 权限档: 只看 `planTurnActive`(本轮是否 plan turn), **不含**
@@ -2957,11 +3054,21 @@ export class ClaudeCodeAgent extends BaseAgent {
                 ),
                 'linux',
               );
-              if (!remoteTurnPolicyForcePrompt && autoDecision.verdict === 'allow') {
+              // 热切换收口:reviewAutoAction 是 async,期间 setPermissionMode 可能收紧(Auto→Ask)
+              // 或放宽(→Full)。和本地 canUseTool 保持同一语义:按 await 返回后的最新档位
+              // 决策，不能继续使用发起审核时的旧 Auto 快照。
+              const modeAfterReview = mutablePermissionMode as PermissionMode;
+              if (modeAfterReview === 'bypassPermissions') {
                 return { kind: 'permission', behavior: 'allow' };
               }
-              if (!remoteTurnPolicyForcePrompt && autoDecision.verdict === 'block') {
-                // 与本地分支同口径:模型判定保持静默(审阅器故障已降级成 ask)。
+              if (modeAfterReview !== 'auto') {
+                // 已切到 Ask/更严:忽略旧 Auto verdict，强制走用户确认。
+                remoteForcePrompt = true;
+              } else if (!remoteTurnPolicyForcePrompt && autoDecision.verdict === 'allow') {
+                return { kind: 'permission', behavior: 'allow' };
+              } else if (!remoteTurnPolicyForcePrompt && autoDecision.verdict === 'block') {
+                // 与本地分支同口径:保留 fail-closed 拒绝，并通知用户是自动审核拦截。
+                autoReviewBlockedNotice.notify();
                 return {
                   kind: 'permission',
                   behavior: 'deny',
@@ -2969,8 +3076,10 @@ export class ClaudeCodeAgent extends BaseAgent {
                 };
               }
               // 与本地分支同口径:故障降级来的 ask 提示一次,让用户知道为何开始被问。
-              if (autoDecision.unavailable) autoReviewUnavailableNotice.notify();
-              remoteForcePrompt = true;
+              if (modeAfterReview === 'auto') {
+                if (autoDecision.unavailable) autoReviewUnavailableNotice.notify();
+                remoteForcePrompt = true;
+              }
             } else {
               if (remoteMcpPolicy === 'auto-approve' && !remoteTurnPolicyForcePrompt) {
                 return { kind: 'permission', behavior: 'allow' };
@@ -3071,7 +3180,7 @@ export class ClaudeCodeAgent extends BaseAgent {
           }
         })().catch(() => undefined);
 
-        if (finalRemotePermissionMode === 'auto') nativeAutoQueries.add(remoteQuery);
+        recordQuerySdkPermissionMode(remoteQuery, finalRemotePermissionMode);
         return remoteQuery;
       }
 
@@ -3154,6 +3263,8 @@ export class ClaudeCodeAgent extends BaseAgent {
       // 计划模式开启时 SDK 跑 plan; 读 mutable 值让 rewind/fork 重建拿到当前档而非创建时快照。
       const sdkStartPermissionMode = extra?.permissionMode ?? effectiveSdkPermissionMode();
       sdkInPlanMode = sdkStartPermissionMode === 'plan';
+      const permissionTighteningFence: PermissionTighteningFence = { active: false };
+      const localClaudeHooks = buildLocalClaudeHooks(permissionTighteningFence);
       const query = sdkQuery({
         prompt: inputQueue as unknown as Parameters<typeof sdkQuery>[0]['prompt'],
         options: {
@@ -3272,7 +3383,8 @@ export class ClaudeCodeAgent extends BaseAgent {
             : {}),
         },
       });
-      if (sdkStartPermissionMode === 'auto') nativeAutoQueries.add(query);
+      queryPermissionTighteningFences.set(query, permissionTighteningFence);
+      recordQuerySdkPermissionMode(query, sdkStartPermissionMode);
       return query;
     };
 
@@ -4030,7 +4142,7 @@ export class ClaudeCodeAgent extends BaseAgent {
         planTurnActive = false;
         if (!mutablePlanMode) {
           sdkInPlanMode = false;
-          void q.setPermissionMode(effectiveSdkPermissionMode()).catch((e) => {
+          void setQuerySdkPermissionMode(q, effectiveSdkPermissionMode()).catch((e) => {
             log.warn('plan turn end setPermissionMode failed', { error: String(e) });
           });
         }
@@ -4060,6 +4172,14 @@ export class ClaudeCodeAgent extends BaseAgent {
             const rawType = (rawMsg as { type?: string } | null)?.type;
             const rawSubtype = (rawMsg as { subtype?: string } | null)?.subtype;
             const rawStatus = (rawMsg as { status?: string } | null)?.status;
+            // Claude OAuth 的原生 Auto classifier 绕过 canUseTool。SDK 会在 result
+            // 汇总 permission_denials；只认 native Auto Query，避免误报普通工具失败。
+            const isNativeAutoReviewBlockedResult =
+              rawType === 'result'
+              && currentTurnSdkPermissionMode() === 'auto'
+              && nativeAutoQueries.has(currentQ)
+              && Array.isArray((rawMsg as { permission_denials?: unknown }).permission_denials)
+              && (rawMsg as { permission_denials: unknown[] }).permission_denials.length > 0;
             const isTerminalTaskNotification =
               rawType === 'system' &&
               rawSubtype === 'task_notification' &&
@@ -4087,6 +4207,13 @@ export class ClaudeCodeAgent extends BaseAgent {
               });
               continue;
             }
+            // Only surface native Auto denials from a live Query. A cancelled
+            // bridge / rewind Query may still drain a late result after a new
+            // turn has re-armed the notice; tombstone and cancellation fences
+            // above must win before this side effect runs.
+            if (isNativeAutoReviewBlockedResult) {
+              autoReviewBlockedNotice.notify();
+            }
             if (noteSdkInitMcpServerNames(rawMsg)) {
               // User/project/local settings MCPs are only revealed by the SDK init
               // payload, after the query has already started. Native OAuth Auto skips
@@ -4102,8 +4229,7 @@ export class ClaudeCodeAgent extends BaseAgent {
                 && nativeAutoQueries.has(currentQ)
               ) {
                 try {
-                  await currentQ.setPermissionMode(effectiveSdkPermissionMode());
-                  nativeAutoQueries.delete(currentQ);
+                  await setQuerySdkPermissionMode(currentQ, effectiveSdkPermissionMode());
                 } catch (error) {
                   // Keeping this query alive would leave connected MCP tools under the
                   // native classifier, which bypasses Cindy's canUseTool policy. Close
@@ -4211,6 +4337,7 @@ export class ClaudeCodeAgent extends BaseAgent {
               getModelContextWindow: () => resolveModelContextWindow(mutableModel),
               getEffort: () => mutableEffort,
               getPermissionMode: () => mutablePermissionMode,
+              autoReviewBlockedResult: isNativeAutoReviewBlockedResult || autoReviewBlockedForTurn,
               getSdkSessionId: () => sdkSessionId,
               getLogTitle: () => lastSendTitle,
               tracker: usageTracker,
@@ -4768,7 +4895,7 @@ export class ClaudeCodeAgent extends BaseAgent {
           replayed = true;
           const targetSdkMode = sdkMode;
           try {
-            await q.setPermissionMode(targetSdkMode);
+            await setQuerySdkPermissionMode(q, targetSdkMode);
             sdkInPlanMode = targetSdkMode === 'plan';
             snapshot.sdkPermissionMode = targetSdkMode;
             log.debug(`${label}: replayed setPermissionMode`, { sdkMode: targetSdkMode });
@@ -4885,6 +5012,54 @@ export class ClaudeCodeAgent extends BaseAgent {
         source: 'claude-code',
       });
     };
+    const retireQueryForPermissionTightening = (
+      query: Query,
+      reason: string,
+    ): void => {
+      // Keep the safety fence on the retired Query itself. A failed close can
+      // never re-enable it, while the resumed replacement gets a fresh fence.
+      const fence = queryPermissionTighteningFences.get(query);
+      if (fence) fence.active = true;
+      continuationCancellationRequiresQueryRebuild = true;
+      canceledBridgeQueries.add(query);
+      inputQueue.clear();
+      try {
+        inputQueue.end();
+      } catch (error) {
+        log.warn(`${reason}: inputQueue.end threw`, { error: String(error) });
+      }
+      recordCanceledQueryClose(query, reason);
+      const cancelledContinuation = cancelActiveContinuation(reason);
+      if (cancelledContinuation) {
+        retireContinuationTasks(cancelledContinuation);
+        emitCancelledContinuationBoundary(cancelledContinuation, reason);
+      } else if (turnInFlight && !sendInAcceptPhase) {
+        turnInFlight = false;
+        turnState.interruptRequested = false;
+        pendingToolIds.clear();
+        clearUpstreamResponseIdle();
+        emitTurnBoundary(reason);
+      }
+    };
+    const tightenPendingFullAccess = (
+      newMode: PermissionMode,
+      reason: string,
+    ): boolean => {
+      if (newMode === 'bypassPermissions') return false;
+      const permissionModeQuery = q;
+      if (!hasPendingFullAccessPermissionWrite(permissionModeQuery)) return false;
+      permissionModeWriteGeneration += 1;
+      mutablePermissionMode = newMode;
+      dismissAllPending(`permission_mode_changed_to_${newMode}`, 'deny');
+      if (!canceledBridgeQueries.has(permissionModeQuery)) {
+        retireQueryForPermissionTightening(permissionModeQuery, reason);
+      }
+      log.info('retired Claude Query after Full access was superseded', {
+        to: newMode,
+        sdk: toSdkPermissionMode(newMode),
+      });
+      return true;
+    };
     const handle: AgentSessionHandle = {
       get id() { return sdkSessionId ?? '<pending>'; },
       agentKind: 'claude-code',
@@ -4914,6 +5089,8 @@ export class ClaudeCodeAgent extends BaseAgent {
           throw new Error('Claude send cancelled before acceptance');
         }
         if (sendOpts) handle.validateSendOptions?.(sendOpts);
+        resetAutoReviewNoticesForNewTurn();
+        autoReviewBlockedForTurn = false;
         let bridgeCompactQueued = false;
         // 保持普通 send / rewind send 原有的同步前置语义：即使 async helper 立即
         // return，裸 await 也会让出一个 microtask，导致调用方在 Query rebuild 真正
@@ -4939,7 +5116,7 @@ export class ClaudeCodeAgent extends BaseAgent {
             sdkInPlanMode = false;
             // rewind 窗口期旧 q 不可写, 跳过 — 档位由下方重建的 buildQuery 决定。
             if (!controlRequestsBlocked()) {
-              void q.setPermissionMode(effectiveSdkPermissionMode()).catch((e) => {
+              void setQuerySdkPermissionMode(q, effectiveSdkPermissionMode()).catch((e) => {
                 log.warn('stale plan turn cleanup setPermissionMode failed', { error: String(e) });
               });
             }
@@ -4960,7 +5137,7 @@ export class ClaudeCodeAgent extends BaseAgent {
           // effectiveSdkPermissionMode()(planTurnActive 已置 true → 'plan') 起档。
           if (!sdkInPlanMode && !controlRequestsBlocked()) {
             try {
-              await q.setPermissionMode('plan');
+              await setQuerySdkPermissionMode(q, 'plan');
               sdkInPlanMode = true;
             } catch (e) {
               log.warn('deferred plan-mode SDK switch failed — sending as a normal turn', { error: String(e) });
@@ -4973,7 +5150,7 @@ export class ClaudeCodeAgent extends BaseAgent {
           sdkInPlanMode = false;
           if (!controlRequestsBlocked()) {
             try {
-              await q.setPermissionMode(toSdkPermissionMode(mutablePermissionMode));
+              await setQuerySdkPermissionMode(q, toSdkPermissionMode(mutablePermissionMode));
             } catch (e) {
               log.warn('plan-armed SDK downgrade for explicit normal turn failed', { error: String(e) });
             }
@@ -5825,7 +6002,7 @@ export class ClaudeCodeAgent extends BaseAgent {
           // 路由错配。与其它 post-hoc setPermissionMode 调用点(plan 审批后 / plan turn 结束)
           // 同款 best-effort:失败只 warn,不回退已成功的切模,让持久配置与运行态保持一致
           // (codex review)。
-          await q.setPermissionMode(toSdkPermissionMode('auto')).catch((e) => {
+          await setQuerySdkPermissionMode(q, toSdkPermissionMode('auto')).catch((e) => {
             log.warn('setModel: auto-review permission-mode reapply failed; model switch kept', {
               model: newModel,
               error: String(e),
@@ -5902,6 +6079,10 @@ export class ClaudeCodeAgent extends BaseAgent {
         return mutableFastMode;
       },
 
+      onPermissionModeRequested(newMode) {
+        tightenPendingFullAccess(newMode, 'permission_mode_tightened');
+      },
+
       async setPermissionMode(newMode) {
         if (reviewMode) {
           log.debug('setPermissionMode ignored for hard read-only Review session', {
@@ -5909,20 +6090,39 @@ export class ClaudeCodeAgent extends BaseAgent {
           });
           return;
         }
+        const previousPermissionMode = mutablePermissionMode;
+        const modeChanged = newMode !== previousPermissionMode;
+        const writeGeneration = ++permissionModeWriteGeneration;
         // 用户自己动过权限档之后,「自动审核不可用」这条一次性提示重新武装:再回到 Auto
         // 又不可用时,他有权再看到一次(否则一个会话里只提示一次会显得像偶发)。
         // 档位变了 → 连**裁决缓存**一起清。缓存 key 不含 permissionMode,切离 Auto 再切回时
         // 会命中先前那条 `unavailable` block —— 审阅器早就恢复了,同一个动作还是被拒
         // (greptile P1 of #1574)。一次性提示同步重新武装:用户既然接管过,之后又不可用
         // 值得再提醒一次。
-        if (newMode !== mutablePermissionMode) {
+        if (modeChanged) {
           autoReviewDecisionCache.clear();
           autoReviewUnavailableNotice.reset();
         }
-        // 计划模式武装中 / 本轮 plan turn 进行中 SDK 恒在 plan 档: 只记录底层权限档
-        // (循环收尾切回时生效), 不 push SDK、不动挂起交互(挂着的多半是 plan_review)。
-        if (mutablePlanMode || planTurnActive) {
-          log.debug('setPermissionMode (deferred, plan mode active)', { from: mutablePermissionMode, to: newMode });
+        if (
+          newMode !== 'bypassPermissions'
+          && mutablePermissionMode === newMode
+          && continuationCancellationRequiresQueryRebuild
+          && canceledBridgeQueries.has(q)
+        ) {
+          // Session has now delivered the serialized half of a tightening that
+          // onPermissionModeRequested already applied synchronously. The next
+          // send rebuilds this retired Query with the latest strict mode.
+          return;
+        }
+        const sdkMode = toSdkPermissionMode(newMode);
+        const isControlBlocked = controlRequestsBlocked();
+        const permissionModeQuery = isControlBlocked ? null : q;
+        if (tightenPendingFullAccess(newMode, 'permission_mode_tightened')) return;
+        // SDK 当前确实处于 plan 档时只记录底层权限档(循环收尾切回时生效)，不 push
+        // SDK、不动挂起交互(挂着的多半是 plan_review)。若 Plan 只是在当前普通 turn
+        // 中为下一轮武装，sdkInPlanMode 仍为 false，权限切换必须照常作用于当前 Query。
+        if (planTurnActive || sdkInPlanMode) {
+          log.debug('setPermissionMode (deferred, plan mode active)', { from: previousPermissionMode, to: newMode });
           mutablePermissionMode = newMode;
           return;
         }
@@ -5933,16 +6133,72 @@ export class ClaudeCodeAgent extends BaseAgent {
         // 否则等于把待确认的越界动作橡皮图章掉。只有 bypassPermissions(Full access)才是
         // 真"全开"。与 Codex 侧 #767"切档时挂起请求统一拒绝"对称。
         const moreOpen = newMode === 'bypassPermissions';
-        dismissAllPending(`permission_mode_changed_to_${newMode}`, moreOpen ? 'allow' : 'deny');
         // SDK PermissionMode union 没有 'ask' (我们对 ChatInput 暴露的统一名字),
         // SDK 侧把 ask 当 default —— 与 startSession 的处理一致。
-        const sdkMode = toSdkPermissionMode(newMode);
-        const isControlBlocked = controlRequestsBlocked();
-        log.debug('setPermissionMode', { from: mutablePermissionMode, to: newMode, sdk: sdkMode, dismissedAs: moreOpen ? 'allow' : 'deny', controlRequestsBlocked: isControlBlocked });
-        if (!isControlBlocked) {
-          await q.setPermissionMode(sdkMode);
+        // Full access 是唯一会让审批逻辑无条件放行的档位。当前 Query 可写时，必须等
+        // SDK 明确应用成功后，才能把它发布为实时档位并批量允许挂起审批。其余档位
+        // 保持 fail-closed：先让 reviewer 看到新约束，并立即拒绝旧的挂起请求。
+        const publishAfterSdk = modeChanged && moreOpen && !isControlBlocked;
+        if (modeChanged && !publishAfterSdk) {
+          mutablePermissionMode = newMode;
         }
-        mutablePermissionMode = newMode;
+        if (!publishAfterSdk) {
+          dismissAllPending(`permission_mode_changed_to_${newMode}`, moreOpen ? 'allow' : 'deny');
+        }
+        log.debug('setPermissionMode', {
+          from: previousPermissionMode,
+          to: newMode,
+          sdk: sdkMode,
+          dismissedAs: publishAfterSdk ? 'allow_after_sdk' : moreOpen ? 'allow' : 'deny',
+          controlRequestsBlocked: isControlBlocked,
+        });
+        if (permissionModeQuery) {
+          try {
+            await setQuerySdkPermissionMode(permissionModeQuery, sdkMode);
+          } catch (error) {
+            // 排队期间更早的放宽 RPC 可能已成功，不能盲目恢复调用前的产品档。
+            // 仅当前 Query 仍在服役时，才按它最后确认成功的 SDK 档恢复；Query 已进入
+            // rewind / rebuild 窗口时保留用户刚选的新档，由 replacement Query 起档。
+            if (
+              modeChanged
+              && !publishAfterSdk
+              && permissionModeWriteGeneration === writeGeneration
+              && mutablePermissionMode === newMode
+              && q === permissionModeQuery
+              && !controlRequestsBlocked()
+            ) {
+              const confirmedSdkMode = queryConfirmedSdkPermissionModes.get(permissionModeQuery);
+              if (confirmedSdkMode === 'default') {
+                // default 同时承载 Ask 与 Cindy Auto fallback；调用前产品档是这两者之一
+                // 时沿用它，保持 UI 语义且与 SDK 的实际约束一致。
+                mutablePermissionMode =
+                  toSdkPermissionMode(previousPermissionMode) === 'default'
+                    ? previousPermissionMode
+                    : 'ask';
+              } else if (confirmedSdkMode !== undefined) {
+                mutablePermissionMode = confirmedSdkMode;
+              } else {
+                mutablePermissionMode = previousPermissionMode;
+              }
+            }
+            throw error;
+          }
+        }
+        // 较新的请求已经接管事实源时，旧 RPC 即使迟到成功也不能再发布状态或处理审批。
+        if (permissionModeWriteGeneration !== writeGeneration) return;
+        // Full access 只能由仍在服役的同一个 Query 确认。RPC 等待期间若 rewind / resume
+        // 恢复已让当前 Query 进入替换窗口，旧 Query 的成功响应不能证明新 Query 已放宽。
+        if (
+          publishAfterSdk
+          && permissionModeQuery
+          && (q !== permissionModeQuery || controlRequestsBlocked())
+        ) {
+          throw new Error('Claude Query changed before Full access was confirmed');
+        }
+        if (publishAfterSdk) {
+          mutablePermissionMode = newMode;
+          dismissAllPending(`permission_mode_changed_to_${newMode}`, 'allow');
+        }
       },
 
       async useCindyAutoReviewFallback() {
@@ -5955,7 +6211,7 @@ export class ClaudeCodeAgent extends BaseAgent {
           && !planTurnActive
           && !controlRequestsBlocked()
         ) {
-          await q.setPermissionMode('default');
+          await setQuerySdkPermissionMode(q, 'default');
         }
         log.warn('Claude native Auto reviewer unavailable; keeping Auto with Cindy fallback', {
           providerId: mutableProviderId,
@@ -5975,19 +6231,62 @@ export class ClaudeCodeAgent extends BaseAgent {
           log.debug('setPlanMode (deferred, turn in flight)', { enabled });
           return;
         }
+        const planModeQuery = controlRequestsBlocked() ? null : q;
+        if (
+          enabled
+          && planModeQuery
+          && hasPendingFullAccessPermissionWrite(planModeQuery)
+        ) {
+          dismissAllPending('plan_mode_enabled', 'deny');
+          retireQueryForPermissionTightening(
+            planModeQuery,
+            'plan_mode_tightened',
+          );
+          log.info('retired Claude Query after Plan superseded pending Full access');
+          return;
+        }
         // 进计划模式 = 收紧(deny 挂起授权); 退出按底层档宽松度决定 —— 与
         // setPermissionMode 的 moreOpen 语义一致(auto 不再算"更宽松",挂起的越界请求
         // 退出 plan 回到 auto 时仍 fail-closed;只有 bypassPermissions 是真"全开")。
         const moreOpen = !enabled && mutablePermissionMode === 'bypassPermissions';
-        dismissAllPending(`plan_mode_${enabled ? 'enabled' : 'disabled'}`, moreOpen ? 'allow' : 'deny');
+        if (!moreOpen) {
+          dismissAllPending(`plan_mode_${enabled ? 'enabled' : 'disabled'}`, 'deny');
+        }
         const sdkMode = effectiveSdkPermissionMode();
         log.debug('setPlanMode', { enabled, sdk: sdkMode, underlying: mutablePermissionMode, controlRequestsBlocked: controlRequestsBlocked() });
         if (controlRequestsBlocked()) {
           // 重建时 buildQuery 以 effectiveSdkPermissionMode() 起档并回写 sdkInPlanMode
           return;
         }
-        await q.setPermissionMode(sdkMode);
+        const permissionModeQuery = q;
+        try {
+          await setQuerySdkPermissionMode(permissionModeQuery, sdkMode);
+        } catch (error) {
+          // A failed exit leaves the SDK in the stricter plan mode. Keep the
+          // product state aligned instead of claiming Full access early.
+          if (
+            !enabled
+            && moreOpen
+            && mutablePermissionMode === 'bypassPermissions'
+            && q === permissionModeQuery
+            && !controlRequestsBlocked()
+          ) {
+            mutablePlanMode = true;
+          }
+          throw error;
+        }
+        if (
+          q !== permissionModeQuery
+          || controlRequestsBlocked()
+          || mutablePlanMode !== enabled
+          || (!enabled && moreOpen && mutablePermissionMode !== 'bypassPermissions')
+        ) {
+          return;
+        }
         sdkInPlanMode = sdkMode === 'plan';
+        if (moreOpen) {
+          dismissAllPending('plan_mode_disabled', 'allow');
+        }
       },
 
       getPlanMode() {

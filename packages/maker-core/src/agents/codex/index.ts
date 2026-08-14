@@ -89,6 +89,7 @@ import {
 import {
   composeAutoReviewIntentWithApprovedPlan,
   composeAutoReviewIntentWithClarification,
+  createAutoReviewBlockedNotice,
   createAutoReviewUnavailableNotice,
   extractAutoReviewUserIntent,
   resolveAutoReviewDecision,
@@ -1113,9 +1114,14 @@ const CODEX_INHERITED_CAPABILITY_SELECTION = Symbol('codexInheritedCapabilitySel
 // 计划实施/修订 turn 的**审查意图**:这些 turn 的 message 是固定内部串('Implement the plan.'),
 // 直接拿它当 review intent 会让灰区 reviewer 完全看不到用户原始请求与获批计划(codex 报)。
 const CODEX_AUTO_REVIEW_INTENT = Symbol('codexAutoReviewIntent');
+// Plan approval/revision starts a new Codex SDK turn, but it is still part of
+// the same user-visible product turn. Carry the originating send generation so
+// a delayed review cannot accidentally inherit state from a newer user send.
+const CODEX_PRODUCT_TURN_CONTINUATION = Symbol('codexProductTurnContinuation');
 type CodexInternalSendOptions = SendOptions & {
   [CODEX_INHERITED_CAPABILITY_SELECTION]?: string;
   [CODEX_AUTO_REVIEW_INTENT]?: string;
+  [CODEX_PRODUCT_TURN_CONTINUATION]?: number;
 };
 const SYSTEM_PLAN_REVIEW_DISMISSAL_REASONS = new Set([
   'no_listener_attached',
@@ -3553,19 +3559,31 @@ export class CodexAgent extends BaseAgent {
      */
     let mutableProviderId: string | null | undefined = opts.providerId;
     let currentAutoReviewIntent = '';
+    // A blocked Auto decision is surfaced as a non-terminal notice immediately,
+    // and carried on the terminal done event so downstream surfaces (IM/Desktop)
+    // cannot lose the product-turn outcome.
+    let autoReviewBlockedForTurn = false;
     const autoReviewDecisionCache = new Map<string, Promise<AutoReviewDecision>>();
     const setAutoReviewIntent = (content: UserMessage['content']): void => {
       currentAutoReviewIntent = extractAutoReviewUserIntent(content);
       autoReviewDecisionCache.clear();
-    // 每条新用户消息 = 新一轮,提示重新武装。ErrorBanner 那份只活到下一条非 error 事件
-    // (renderer 的 handleStreamEvent 会清 recoverableError),所以「整个会话只说一次」
-    // 会让用户在后续轮次里完全看不到;改为每轮至多一条 —— 不刷屏,又保证每一轮遇到时
-    // 都有机会看见。持久呈现需要一条真正的会话级 notice 通道,见 issue 外推。
+    };
+    // steer、澄清和计划批准仍属同一 turn，只有新 send 才重新武装提示。
+    const resetAutoReviewNoticesForNewTurn = (): void => {
       autoReviewUnavailableNotice.reset();
+      autoReviewBlockedNotice.reset();
     };
     // 「自动审核不可用」的会话级一次性提示(issue #1574);与 Claude / Pi 同口径,走既有的
     // 非终止 error 事件 + `[CODE]` 约定,不新增事件类型。
     const autoReviewUnavailableNotice = createAutoReviewUnavailableNotice((message) => {
+      eventQueue.push({
+        type: 'error',
+        data: { message, isTerminal: false },
+        source: 'codex',
+      });
+    });
+    const autoReviewBlockedNotice = createAutoReviewBlockedNotice((message) => {
+      autoReviewBlockedForTurn = true;
       eventQueue.push({
         type: 'error',
         data: { message, isTerminal: false },
@@ -5365,6 +5383,7 @@ export class CodexAgent extends BaseAgent {
       // 计划审批期间用户可能继续发消息(currentAutoReviewIntent 会被覆盖):实施/修订 turn 的审查
       // 意图必须锚在**发起计划时**的原始请求上(codex 报)。
       const planRequestAutoReviewIntent = currentAutoReviewIntent;
+      const planRequestSendGeneration = sendGeneration;
       const planFollowUpSendOptions = (
         additionalSelectionText = '',
         autoReviewIntent?: string,
@@ -5379,6 +5398,7 @@ export class CodexAgent extends BaseAgent {
           .filter(Boolean)
           .join('\n'),
         ...(autoReviewIntent ? { [CODEX_AUTO_REVIEW_INTENT]: autoReviewIntent } : {}),
+        [CODEX_PRODUCT_TURN_CONTINUATION]: planRequestSendGeneration,
       });
       const emitPlanFollowUpStartFailure = (kind: 'implementation' | 'revision', error: unknown): void => {
         log.warn(`plan ${kind} turn failed to start`, { error: String(error) });
@@ -5400,6 +5420,18 @@ export class CodexAgent extends BaseAgent {
       log.debug('plan review ▶ dispatch', { turnId, planChars: plan.length });
       const decision = await dispatchInteraction({ kind: 'plan_review', requestId, plan });
       if (closed) return;
+      // A newer explicit send owns the product turn now. The old review may
+      // still resolve after the user has moved on; never let that stale answer
+      // start an implementation/revision turn or mutate the newer turn's
+      // per-turn state.
+      if (sendGeneration !== planRequestSendGeneration) {
+        log.debug('plan review resolved after a newer user turn; dropping stale follow-up', {
+          turnId,
+          planRequestSendGeneration,
+          currentSendGeneration: sendGeneration,
+        });
+        return;
+      }
       if (decision.kind !== 'plan_review') {
         log.warn('plan review got mismatched decision', { decKind: decision.kind });
         return;
@@ -5521,11 +5553,13 @@ export class CodexAgent extends BaseAgent {
             );
             // 无人值守:只接受 core 判为 auto-approve 的安全动作。prompt / prompt-each-time 都意味着
             // "需人确认"而此路径无人在场 → 一律 fail-closed decline(AGENTS.md 无人值守安全底线)。
+            if (verdict !== 'auto-approve') autoReviewBlockedNotice.notify();
             return verdict === 'auto-approve' ? Promise.resolve('accept') : Promise.resolve('decline');
           }
           // 命令/文件类审批却没有可分类的 action(如 permissions 能力升级)——无法审查的高权限动作 →
           // 同样 fail-closed 拒绝。mcpServerElicitation(交互输入)有自己的 forceConfirmToolCall 门,保留 auto-accept。
           if (kind === 'commandExecution' || kind === 'fileChange') {
+            autoReviewBlockedNotice.notify();
             return Promise.resolve('decline');
           }
           return Promise.resolve('accept');
@@ -5552,8 +5586,9 @@ export class CodexAgent extends BaseAgent {
           } else if (decision.verdict === 'allow') {
             return 'accept';
           } else if (decision.verdict === 'block') {
-            // 模型判定动作有更安全的做法 —— 按 Auto 本意保持静默。
-            // (审阅器故障已在 resolveAutoReviewDecision 降级成 ask,不会走到这里。)
+            // 保持 Auto 的 fail-closed 语义，但明确告诉用户这是审核决定；原始 reason
+            // 仍只给 Agent 选择更安全的替代方案，不当作用户可见产品文案。
+            autoReviewBlockedNotice.notify();
             return 'decline';
           } else {
             // Only red-line decisions reach the user and they cannot be remembered.
@@ -8055,7 +8090,12 @@ export class CodexAgent extends BaseAgent {
         }
         eventQueue.push({
           type: 'done',
-          data: { type: 'codex/event/task_complete', cancelled: turn.status === 'interrupted', raw: turn },
+          data: {
+            type: 'codex/event/task_complete',
+            cancelled: turn.status === 'interrupted',
+            raw: turn,
+            ...(autoReviewBlockedForTurn ? { autoReviewBlocked: true } : {}),
+          },
           source: 'codex',
         });
         latestPlanByTurn.delete(turn.id);
@@ -8095,6 +8135,7 @@ export class CodexAgent extends BaseAgent {
           usage: codexDoneUsage,
           raw: turn,
           plan: latestPlanByTurn.get(turn.id) ?? null,
+          ...(autoReviewBlockedForTurn ? { autoReviewBlocked: true } : {}),
         },
         source: 'codex',
       });
@@ -8802,6 +8843,10 @@ export class CodexAgent extends BaseAgent {
         return;
       }
       if (params.review.status === 'denied') {
+        // Guardian reviews are asynchronous. If the user has already left Auto,
+        // the late verdict belongs to the old permission mode and must not
+        // produce a user-facing Auto-block notice or terminal marker.
+        if (mutablePermissionMode !== 'auto') return;
         // Match Claude Auto: a real classifier verdict is authoritative. Codex has
         // already blocked the action and returned the denial to the model; do not
         // weaken Auto by offering a user override prompt.
@@ -8813,6 +8858,7 @@ export class CodexAgent extends BaseAgent {
           riskLevel: params.review.riskLevel,
           rationale: params.review.rationale,
         });
+        autoReviewBlockedNotice.notify();
       }
     };
 
@@ -9851,12 +9897,31 @@ export class CodexAgent extends BaseAgent {
         if (rejectClosedOrCancelledSend(sendOpts, 'before start')) {
           return;
         }
+        const internalSendOpts = sendOpts as CodexInternalSendOptions | undefined;
+        const continuationGeneration =
+          internalSendOpts?.[CODEX_PRODUCT_TURN_CONTINUATION];
+        if (
+          continuationGeneration !== undefined
+          && continuationGeneration !== sendGeneration
+        ) {
+          log.debug('dropping stale plan continuation before turn/start', {
+            continuationGeneration,
+            currentSendGeneration: sendGeneration,
+          });
+          return;
+        }
+        const continuesCurrentProductTurn =
+          continuationGeneration === sendGeneration;
         // 用户开启新 turn = 旧重连序列作废；deadline 不得跨 turn 误伤新请求。
         clearReconnectStall();
         if (sendOpts) handle.validateSendOptions?.(sendOpts);
+        if (!continuesCurrentProductTurn) {
+          resetAutoReviewNoticesForNewTurn();
+          autoReviewBlockedForTurn = false;
+        }
         activeTurnPermissionPolicy = sendOpts?.turnPermissionPolicy ?? null;
         const capabilitySelectionText =
-          (sendOpts as CodexInternalSendOptions | undefined)?.[
+          internalSendOpts?.[
             CODEX_INHERITED_CAPABILITY_SELECTION
           ] ?? userMessageText(message.content);
         assertCurrentHost('turn/start');
