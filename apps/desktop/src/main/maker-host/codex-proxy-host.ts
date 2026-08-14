@@ -1411,7 +1411,7 @@ function xaiToolChoiceReferencesRemovedTool(
 
 function sanitizeXaiTools(
   body: Record<string, unknown>,
-  options: { preserveNoneToolChoice?: boolean } = {},
+  options: { preserveNoneToolChoice?: boolean; preserveSerialToolCalls?: boolean } = {},
 ): Record<string, unknown> | null {
   if (!Array.isArray(body.tools)) return null;
 
@@ -1450,7 +1450,11 @@ function sanitizeXaiTools(
     if (!(options.preserveNoneToolChoice && next.tool_choice === 'none')) {
       delete next.tool_choice;
     }
-    delete next.parallel_tool_calls;
+    // first-party xAI 会在 sanitize 之后重新注入 x_search;调用方显式要求串行
+    // (parallel_tool_calls:false)时保留该标记,避免补回的工具恢复成可并行调用。
+    if (!(options.preserveSerialToolCalls && next.parallel_tool_calls === false)) {
+      delete next.parallel_tool_calls;
+    }
   }
   return next;
 }
@@ -1812,7 +1816,10 @@ function createXaiResponsesCompatTransform(): RequestTransform {
     if (current) changed = true;
     else current = body;
 
-    const withSanitizedTools = sanitizeXaiTools(current, { preserveNoneToolChoice: true });
+    const withSanitizedTools = sanitizeXaiTools(current, {
+      preserveNoneToolChoice: true,
+      preserveSerialToolCalls: true,
+    });
     if (withSanitizedTools) {
       current = withSanitizedTools;
       changed = true;

@@ -2813,7 +2813,23 @@ describe('codex proxy host', () => {
 
       expect(out.tools).toEqual([{ type: 'x_search' }]);
       expect(out.tool_choice).toBe('none');
-      expect(out).not.toHaveProperty('parallel_tool_calls');
+      expect(out.parallel_tool_calls).toBe(false);
+    });
+
+    it('first-party xAI 过滤空工具后保留 parallel_tool_calls:false,补回的 x_search 保持串行', async () => {
+      const out = (await runXaiTransforms('serial-after-filter', {
+        model: 'xai/grok-4.5',
+        tools: [{ type: 'namespace', name: 'multi_agent_v1', tools: [] }],
+        tool_choice: 'auto',
+        parallel_tool_calls: false,
+        input: [{ role: 'user', content: 'hi' }],
+      })) as Record<string, unknown>;
+
+      expect(out.tools).toEqual([{ type: 'x_search' }]);
+      // 显式 'auto' 与缺省等价,被 sanitizer 删除后仍允许调用工具;
+      // 此时保留串行标记才有意义(补回的 x_search 不再并行)。
+      expect(out).not.toHaveProperty('tool_choice');
+      expect(out.parallel_tool_calls).toBe(false);
     });
 
     it('上游已声明 x_search 时不重复注入,也不覆盖其参数', async () => {
