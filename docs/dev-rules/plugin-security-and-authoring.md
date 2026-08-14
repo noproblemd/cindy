@@ -224,6 +224,21 @@
   并在票据库内重新解析核对，路径映射已变化时拒绝并要求重新确认。出票后真正读／写时仍须
   再次核对根与目标真身；保存文件必须排他创建且不跟随最终 symlink，不能让短命票据留下消费期
   TOCTOU。附件继续使用裁决前已读入的字节，不得在批准后重新跟随原始路径。
+- 媒体模型接入分成两层：插件声明并封装业务能力，Cindy Core 提供低级目录和调用能力。
+  插件设置页／panel 只能通过同源只读 `/media-models?type=image|video` 配置模型；Host 只按
+  Gateway `mode` 切图片／视频大类，并把 `architecture` 归一化后的 `modalities.input/output`
+  原样交给插件。出图、改图、文生视频、图生视频等业务动作由插件自行解释，Host 不建立
+  第二套能力映射；缺少 `modalities` 时插件不得按型号名或 Guide 猜测。响应不得包含 Guide、
+  endpoint 或凭证。新媒体生成请求只能由当前 Agent 调用永久 Core `media`
+  工具发起，插件沙箱和 panel 不得直接提交、轮询或下载。存量 `cindy-request` 媒体代办仅作
+  兼容，不得作为新 Guide 模型的接入路径。插件工具通过现有 `tool-result` 返回普通 JSON，
+  Agent 读取后自行决定下一次 `media` 调用；Host 不识别插件专用媒体意图字段，也不自动
+  转发。插件需要结果时，在普通接收工具上用 `attachmentArgs` 声明承载媒体地址的顶层
+  参数名；Agent 后续只需按工具参数调用，Host 从这些参数机械提取地址并复用已有的
+  `ghost_call.attachments` 通用授权链完成交接，并在派发前把声明参数中的原地址改写为该
+  插件自己的 `cindy-ghost://<id>/media/<hash>.<ext>` 地址，绝不把本地绝对路径暴露给插件。
+  显式 `ghost_call.attachments` 仍兼容并与声明参数去重；插件自行保存业务状态和更新 UI。
+  Host 不自动回调插件，也不得新增画廊等插件业务语义。
 - 面板供片与注入的主题 token 只用 `ghostPanelTheme.ts` 白名单内的值，不扩大暴露面。
 - `ios-simulator` 槽只允许读取 Host 当前台前任务的公开模拟器状态，并请求打开既有
   Host viewer。请求协议不得出现插件自报 `sessionId`，可选 `instanceId` 必须重新匹配
