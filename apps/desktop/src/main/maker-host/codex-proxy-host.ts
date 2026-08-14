@@ -1829,7 +1829,18 @@ function createXaiResponsesCompatTransform(): RequestTransform {
     // 保证注入项不会被同一轮的裁剪逻辑改形或丢掉。
     // Guardian must retain xAI's schema/input compatibility, but it must not
     // gain provider-hosted search tools while reviewing another action.
-    if (!guardianParentThreadIdFromHeaders(ctx.headers)) {
+    // 调用方声明了 cache-only 搜索(xAI 无法表达 external_web_access=false,已被
+    // sanitize 摘掉)时,绝不能靠重新注入 x_search 把"禁止实时外网搜索"扩大成
+    // 可实时搜 X——无论该禁令是否以强制 tool_choice 表达,都跳过注入。
+    const cacheOnlySearchProhibited =
+      Array.isArray(body.tools) &&
+      body.tools.some(
+        (tool) =>
+          isPlainObject(tool) &&
+          tool.type === 'web_search' &&
+          tool.external_web_access === false,
+      );
+    if (!guardianParentThreadIdFromHeaders(ctx.headers) && !cacheOnlySearchProhibited) {
       const withServerSideTools = ensureXaiServerSideTools(current);
       if (withServerSideTools) {
         current = withServerSideTools;

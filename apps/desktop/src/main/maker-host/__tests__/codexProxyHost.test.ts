@@ -2832,6 +2832,35 @@ describe('codex proxy host', () => {
       expect(out.parallel_tool_calls).toBe(false);
     });
 
+    it('cache-only 搜索被强制时绝不注入 x_search,不把实时搜索禁令扩大成可实时搜 X', async () => {
+      const out = (await runXaiTransforms('forced-cache-only', {
+        model: 'xai/grok-4.5',
+        tools: [{ type: 'web_search', external_web_access: false }],
+        tool_choice: { type: 'web_search' },
+        input: [{ role: 'user', content: 'hi' }],
+      })) as Record<string, unknown>;
+
+      // xAI 无法表达 external_web_access=false,该工具被摘掉;禁令仍在,不得
+      // 靠重新注入 x_search 恢复实时搜索。
+      expect(out).not.toHaveProperty('tools');
+      expect(out).not.toHaveProperty('tool_choice');
+    });
+
+    it('cache-only 搜索与 function 工具并存时不注入 x_search,保留剩余工具', async () => {
+      const out = (await runXaiTransforms('cache-only-with-function', {
+        model: 'xai/grok-4.5',
+        tools: [
+          { type: 'web_search', external_web_access: false },
+          { type: 'function', name: 'read_file' },
+        ],
+        tool_choice: { type: 'web_search' },
+        input: [{ role: 'user', content: 'hi' }],
+      })) as Record<string, unknown>;
+
+      expect(out.tools).toEqual([{ type: 'function', name: 'read_file' }]);
+      expect(out.tool_choice).toBe('auto');
+    });
+
     it('上游已声明 x_search 时不重复注入,也不覆盖其参数', async () => {
       const out = (await runXaiTransforms('already-declared', {
         model: 'xai/grok-4.5',
