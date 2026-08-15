@@ -29,6 +29,7 @@ export type {
   ProviderPreset,
   ProviderPresetRuntime,
   PresetSortRegion,
+  ProviderUsageCapability,
   OAuthAuthorizationCodeDescriptor,
   OAuthDeviceCodeDescriptor,
   OAuthProviderDescriptor,
@@ -40,7 +41,7 @@ export { effectivePiWireProtocol, preservesPiCatalogModels } from './pi-catalog-
 
 export { resolveCodexCompatibilityWireProtocol } from './codexCompatibility.js';
 
-export { BUNDLED_CATALOG, BUILTIN_PROVIDERS, parseCatalog, presetDisplayName, sanitizePresets, sortPresetsForRegion } from './catalog.js';
+export { BUNDLED_CATALOG, BUILTIN_PROVIDERS, parseCatalog, presetDisplayName, sanitizePresets, sortPresetsForRegion, isUsableUsageCapability } from './catalog.js';
 
 export {
   buildUserProvider,
