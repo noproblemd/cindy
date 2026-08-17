@@ -46,6 +46,7 @@ import type {
 } from '@cindy/model-providers';
 
 import { getReadyBinaryPath } from '../agent-binaries/index.js';
+import { t } from '../i18n.js';
 import { getPiExtraSpawnConfig } from '../mcp-integrations/piEnvironment.js';
 import { listCustomProvidersWithSecureHeaders } from './custom-provider-header-secrets.js';
 import { readCustomProviderKey } from '../secrets/providerSecretStore.js';
@@ -68,6 +69,8 @@ import {
 } from './mcp-tool-approval-policy.js';
 import { getRipgrepBinaryPath, claudeUpstreamEndpoint } from './runtime-configs.js';
 import { getActiveCatalog, resolveXdPiGatewayWireProtocol } from './active-catalog.js';
+import { mutatePiPackage, resolveManagedPiPackageResources } from './pi-package-store.js';
+import { issuePiPackageMutationGrant } from './pi-package-mutation-grant.js';
 
 const log = createLogger('pi-host');
 
@@ -1282,6 +1285,30 @@ export function buildPiAgent(opts: BuildPiAgentOpts): PiAgent | null {
       if (remoteHostId) return '$HOME/.xdt-server/v1/pi-agent-home';
       return path.join(app.getPath('userData'), 'pi-agent-home');
     },
+    resolvePiManagedPackageResources: resolveManagedPiPackageResources,
+    mutatePiManagedPackage: (request) => {
+      if (
+        request.authorization !== 'exact-user-command' &&
+        request.authorization !== 'confirmed-tool-call'
+      ) {
+        throw new Error('Pi extension mutation is missing host-trusted authorization');
+      }
+      const storeRequest = {
+        action: request.action,
+        source: request.source,
+      } as const;
+      return mutatePiPackage(storeRequest, issuePiPackageMutationGrant(storeRequest));
+    },
+    getPiExtensionUiStrings: () => ({
+      confirm: t('settings.piPackages.extensionDialogConfirm'),
+      cancel: t('settings.piPackages.cancel'),
+      mutationFailed: t('settings.piPackages.operationFailed'),
+      mutationSuccess: {
+        install: t('settings.piPackages.success.install'),
+        update: t('settings.piPackages.success.update'),
+        remove: t('settings.piPackages.success.remove'),
+      },
+    }),
     preparePiExtraSpawnConfig: async (providers, ctx) => {
       const extra = await getPiExtraSpawnConfig(providers, opts.logger, ctx);
       if (!extra?.mcpBridge || extra.mcpBridge.servers.length === 0) return extra;

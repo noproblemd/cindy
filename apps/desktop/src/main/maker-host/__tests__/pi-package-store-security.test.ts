@@ -1,0 +1,1060 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { promises as fs } from 'node:fs';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+
+const runtime = vi.hoisted(() => ({
+  userData: '',
+  listOutput: '',
+  listOutcomes: [] as Array<{ stdout?: string; stderr?: string; exitCode: number }>,
+  stderr: '',
+  exitCode: 0,
+  spawns: [] as Array<{ args: string[]; env: Record<string, string | undefined>; detached?: boolean }>,
+  holdMutationCommand: false,
+  pendingClose: null as null | ((code: number) => void),
+}));
+
+const processRuntime = vi.hoisted(() => ({
+  killTree: vi.fn(),
+  pendingTreeSettled: null as null | (() => void),
+}));
+
+const lockRuntime = vi.hoisted(() => ({
+  calls: [] as Array<{ lockPath: string; label: string; waitMs?: number }>,
+  tail: Promise.resolve() as Promise<void>,
+  active: 0,
+  maxActive: 0,
+  nextStatus: null as null | { held: false; reason: 'busy' | 'unavailable' },
+}));
+
+vi.mock('electron', () => ({
+  app: { getPath: () => runtime.userData },
+}));
+
+vi.mock('../../agent-binaries/index.js', () => ({
+  getReadyBinaryPath: () => '/mock/0.83.0/pi',
+}));
+
+vi.mock('../../logger.js', () => ({
+  createLogger: () => ({
+    trace: vi.fn(), debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), fatal: vi.fn(),
+    child() { return this; },
+  }),
+}));
+
+vi.mock('../../device-link/crossProcessLock.js', () => ({
+  withSecurityBoundaryLock: vi.fn(async (
+    lockPath: string,
+    options: { label: string; waitMs?: number },
+    task: (status: { held: true } | { held: false; reason: 'busy' | 'unavailable' }) => Promise<unknown>,
+  ) => {
+    lockRuntime.calls.push({ lockPath, label: options.label, waitMs: options.waitMs });
+    if (lockRuntime.nextStatus) {
+      const status = lockRuntime.nextStatus;
+      lockRuntime.nextStatus = null;
+      return task(status);
+    }
+    const previous = lockRuntime.tail;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    lockRuntime.tail = previous.then(() => gate);
+    await previous.catch(() => undefined);
+    lockRuntime.active += 1;
+    lockRuntime.maxActive = Math.max(lockRuntime.maxActive, lockRuntime.active);
+    try {
+      return await task({ held: true });
+    } finally {
+      lockRuntime.active -= 1;
+      release();
+    }
+  }),
+}));
+
+vi.mock('../../scheduler-host/proc-util.js', () => ({
+  killProcessTree: (...args: unknown[]) => {
+    processRuntime.killTree(...args);
+    processRuntime.pendingTreeSettled = args[2] as (() => void) | undefined ?? null;
+  },
+}));
+
+vi.mock('node:child_process', () => ({
+  spawn: (_binary: string, args: string[], options: { env?: Record<string, string | undefined>; detached?: boolean }) => {
+    runtime.spawns.push({ args: [...args], env: { ...(options.env ?? {}) }, detached: options.detached });
+    const stdoutHandlers: Array<(chunk: Buffer) => void> = [];
+    const stderrHandlers: Array<(chunk: Buffer) => void> = [];
+    const closeHandlers: Array<(code: number) => void> = [];
+    const errorHandlers: Array<(error: Error) => void> = [];
+    const child = {
+      stdout: { on: (_event: string, handler: (chunk: Buffer) => void) => stdoutHandlers.push(handler) },
+      stderr: { on: (_event: string, handler: (chunk: Buffer) => void) => stderrHandlers.push(handler) },
+      once: (event: string, handler: ((code: number) => void) | ((error: Error) => void)) => {
+        if (event === 'close') closeHandlers.push(handler as (code: number) => void);
+        if (event === 'error') errorHandlers.push(handler as (error: Error) => void);
+      },
+      kill: vi.fn(),
+      pid: 4242,
+      exitCode: null,
+      signalCode: null,
+    };
+    runtime.pendingClose = (code) => {
+      for (const handler of closeHandlers) handler(code);
+    };
+    queueMicrotask(() => {
+      if (runtime.holdMutationCommand && !args.includes('list')) return;
+      const outcome = args.includes('list') ? runtime.listOutcomes.shift() : undefined;
+      if (args.includes('list')) {
+        for (const handler of stdoutHandlers) {
+          handler(Buffer.from(outcome?.stdout ?? runtime.listOutput));
+        }
+      }
+      const stderr = outcome?.stderr ?? runtime.stderr;
+      if (stderr) {
+        for (const handler of stderrHandlers) handler(Buffer.from(stderr));
+      }
+      for (const handler of closeHandlers) handler(outcome?.exitCode ?? runtime.exitCode);
+    });
+    return child;
+  },
+}));
+
+const roots: string[] = [];
+
+async function createPackage(options?: {
+  oversizedManifest?: boolean;
+  lifecycleScript?: boolean;
+  source?: string;
+}): Promise<{
+  root: string;
+  source: string;
+}> {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cindy-pi-package-security-pkg-'));
+  roots.push(root);
+  const source = options?.source
+    ?? (options?.oversizedManifest ? 'npm:oversized-package' : 'npm:test-extension');
+  const prompts = options?.oversizedManifest
+    ? Array.from({ length: 257 }, (_, index) => `prompts/${index}.md`)
+    : ['./prompts'];
+  await fs.mkdir(path.join(root, 'extensions'), { recursive: true });
+  await fs.mkdir(path.join(root, 'prompts'), { recursive: true });
+  await fs.writeFile(path.join(root, 'package.json'), JSON.stringify({
+    name: source.slice(4),
+    version: '1.0.0',
+    pi: { extensions: ['./extensions'], prompts },
+    ...(options?.lifecycleScript ? { scripts: { postinstall: 'node generate.js' } } : {}),
+  }));
+  await fs.writeFile(path.join(root, 'extensions', 'index.ts'), `
+    export default function setup(pi: any) {
+      pi.registerCommand('managed-test', {
+        handler(_args: string, ctx: any) { ctx.ui.notify('ok'); },
+      });
+    }
+  `);
+  await fs.writeFile(path.join(root, 'prompts', 'hello.md'), '---\ndescription: hello\n---\nHello\n');
+  runtime.listOutput = `User packages:\n  ${source}\n    ${root}\n`;
+  return { root, source };
+}
+
+beforeEach(async () => {
+  runtime.userData = await fs.mkdtemp(path.join(os.tmpdir(), 'cindy-pi-package-security-home-'));
+  roots.push(runtime.userData);
+  runtime.listOutput = '';
+  runtime.listOutcomes = [];
+  runtime.stderr = '';
+  runtime.exitCode = 0;
+  runtime.spawns = [];
+  runtime.holdMutationCommand = false;
+  runtime.pendingClose = null;
+  processRuntime.killTree.mockReset();
+  processRuntime.pendingTreeSettled = null;
+  lockRuntime.calls = [];
+  lockRuntime.tail = Promise.resolve();
+  lockRuntime.active = 0;
+  lockRuntime.maxActive = 0;
+  lockRuntime.nextStatus = null;
+  vi.resetModules();
+});
+
+afterEach(async () => {
+  vi.useRealTimers();
+  await Promise.all(roots.splice(0).map((root) => fs.rm(root, { recursive: true, force: true })));
+});
+
+async function mutateAuthorized(
+  store: typeof import('../pi-package-store.js'),
+  request: import('../../../shared/piPackages.js').PiPackageMutationRequest,
+) {
+  const { issuePiPackageMutationGrant } = await import('../pi-package-mutation-grant.js');
+  return store.mutatePiPackage(request, issuePiPackageMutationGrant(request));
+}
+
+describe('Pi package executable-code boundary', () => {
+  it.each(['darwin', 'win32'] as const)(
+    'waits for timed-out package trees to close on %s',
+    async (platform) => {
+      const originalPlatform = process.platform;
+      Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+      try {
+        const store = await import('../pi-package-store.js');
+        runtime.holdMutationCommand = true;
+        let settled = false;
+        const pending = store.runPiPackageCommand(['install', 'npm:test'], 1).finally(() => {
+          settled = true;
+        });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(processRuntime.killTree).toHaveBeenCalledOnce();
+        expect(processRuntime.killTree).toHaveBeenCalledWith(
+          4242,
+          expect.any(Object),
+          expect.any(Function),
+          { requireWindowsDescendantConfirmation: true },
+        );
+        expect(runtime.spawns.at(-1)?.detached).toBe(platform !== 'win32');
+        expect(settled).toBe(false);
+        runtime.pendingClose?.(1);
+        await Promise.resolve();
+        expect(settled).toBe(false);
+        processRuntime.pendingTreeSettled?.();
+        await expect(pending).rejects.toThrow(/timed out/);
+      } finally {
+        Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+      }
+    },
+  );
+
+  it.each(['darwin', 'win32'] as const)(
+    'force-settles a timed-out package tree when stdio never closes on %s',
+    async (platform) => {
+      const originalPlatform = process.platform;
+      Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+      try {
+        const store = await import('../pi-package-store.js');
+        runtime.holdMutationCommand = true;
+        let failure: unknown;
+        const pending = store.runPiPackageCommand(['install', 'npm:test'], 1).catch((error) => {
+          failure = error;
+        });
+
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(processRuntime.killTree).toHaveBeenCalledOnce();
+        processRuntime.pendingTreeSettled?.();
+        await new Promise((resolve) => setTimeout(resolve, 900));
+        expect(failure).toBeUndefined();
+        expect(runtime.pendingClose).not.toBeNull();
+        await pending;
+        expect(failure).toBeInstanceOf(Error);
+        expect((failure as Error).message).toMatch(/timed out/);
+      } finally {
+        Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+      }
+    },
+  );
+
+  it('binds mutation grants to one exact request and rejects replay', async () => {
+    const { source } = await createPackage();
+    const store = await import('../pi-package-store.js');
+    const { issuePiPackageMutationGrant } = await import('../pi-package-mutation-grant.js');
+    const request = { action: 'install' as const, source };
+    const grant = issuePiPackageMutationGrant(request);
+
+    await expect(store.mutatePiPackage({ action: 'remove', source })).rejects.toThrow(
+      /explicit authorization/i,
+    );
+
+    await expect(store.mutatePiPackage({ action: 'update', source }, grant)).rejects.toThrow(
+      /invalid or expired/i,
+    );
+    await expect(store.mutatePiPackage(request, grant)).rejects.toThrow(/invalid or expired/i);
+
+    const fresh = issuePiPackageMutationGrant(request);
+    await expect(store.mutatePiPackage(request, fresh)).resolves.toMatchObject({ changed: true });
+    await expect(store.mutatePiPackage(request, fresh)).rejects.toThrow(/invalid or expired/i);
+  });
+
+  it('holds Extension packages disabled until explicit approval and revokes approval on update', async () => {
+    const { root, source } = await createPackage();
+    await fs.mkdir(path.join(root, 'skills', 'sample'), { recursive: true });
+    await fs.writeFile(
+      path.join(root, 'skills', 'sample', 'SKILL.md'),
+      '---\nname: sample\ndescription: sample skill\n---\nold skill\n',
+    );
+    const manifest = JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8')) as {
+      pi: { skills?: string[] };
+    };
+    manifest.pi.skills = ['./skills'];
+    await fs.writeFile(path.join(root, 'package.json'), JSON.stringify(manifest));
+    const store = await import('../pi-package-store.js');
+
+    const initial = await store.listPiPackages();
+    expect(initial.packages[0]).toMatchObject({
+      source,
+      enabled: false,
+      requiresExtensionApproval: true,
+    });
+    await expect(
+      store.mutatePiPackage({
+        action: 'set-enabled',
+        source,
+        enabled: true,
+      }),
+    ).rejects.toThrow(/explicit authorization/);
+
+    const approved = await mutateAuthorized(store, {
+      action: 'set-enabled',
+      source,
+      enabled: true,
+    });
+    expect(approved.affectedPackage).toMatchObject({ source, enabled: true });
+    expect(approved.affectedPackage?.requiresExtensionApproval).toBeUndefined();
+    const snapshotRoot = path.join(runtime.userData, 'session-home', 'managed-packages');
+    const snapshot = await store.resolveManagedPiPackageResources({ snapshotRoot });
+    const snapshotExtension = path.join(snapshotRoot, '0', 'extensions', 'index.ts');
+    const snapshotSkill = path.join(snapshotRoot, '0', 'skills', 'sample', 'SKILL.md');
+    const snapshotPrompt = path.join(snapshotRoot, '0', 'prompts', 'hello.md');
+    expect(snapshot).toMatchObject({
+      extensions: [snapshotExtension],
+      skills: [{ path: snapshotSkill, name: 'sample' }],
+      promptTemplates: [snapshotPrompt],
+      packageRoots: [path.join(snapshotRoot, '0')],
+    });
+    const frozenResources = await Promise.all([
+      fs.readFile(snapshotExtension, 'utf8'),
+      fs.readFile(snapshotSkill, 'utf8'),
+      fs.readFile(snapshotPrompt, 'utf8'),
+    ]);
+    await fs.writeFile(path.join(root, 'extensions', 'index.ts'), 'export default function changed() {}');
+    await fs.writeFile(path.join(root, 'skills', 'sample', 'SKILL.md'), '# changed');
+    await fs.writeFile(path.join(root, 'prompts', 'hello.md'), 'changed');
+    await expect(Promise.all([
+      fs.readFile(snapshotExtension, 'utf8'),
+      fs.readFile(snapshotSkill, 'utf8'),
+      fs.readFile(snapshotPrompt, 'utf8'),
+    ])).resolves.toEqual(frozenResources);
+
+    const updated = await mutateAuthorized(store, { action: 'update', source });
+    expect(updated.affectedPackage).toMatchObject({
+      source,
+      enabled: false,
+      requiresExtensionApproval: true,
+    });
+    await fs.rm(root, { recursive: true, force: true });
+    await expect(Promise.all([
+      fs.readFile(snapshotExtension, 'utf8'),
+      fs.readFile(snapshotSkill, 'utf8'),
+      fs.readFile(snapshotPrompt, 'utf8'),
+    ])).resolves.toEqual(frozenResources);
+  });
+
+  it('preserves npm hoisted dependencies in the isolated session snapshot', async () => {
+    const source = 'npm:hoisted-extension';
+    const npmRoot = path.join(runtime.userData, 'pi-package-home', 'npm');
+    const nodeModulesRoot = path.join(npmRoot, 'node_modules');
+    const packageRoot = path.join(nodeModulesRoot, 'hoisted-extension');
+    const dependencyRoot = path.join(nodeModulesRoot, 'hoisted-dependency');
+    await fs.mkdir(path.join(packageRoot, 'extensions'), { recursive: true });
+    await fs.mkdir(dependencyRoot, { recursive: true });
+    await fs.writeFile(path.join(packageRoot, 'package.json'), JSON.stringify({
+      name: 'hoisted-extension',
+      version: '1.0.0',
+      dependencies: { 'hoisted-dependency': '1.0.0' },
+      pi: { extensions: ['./extensions/index.js'] },
+    }));
+    await fs.writeFile(path.join(packageRoot, 'extensions', 'index.js'), [
+      "const marker = require('hoisted-dependency');",
+      'module.exports = { dependencyMarker: marker };',
+      '',
+    ].join('\n'));
+    await fs.writeFile(path.join(dependencyRoot, 'package.json'), JSON.stringify({
+      name: 'hoisted-dependency',
+      version: '1.0.0',
+      main: './index.js',
+    }));
+    await fs.writeFile(path.join(dependencyRoot, 'index.js'), "module.exports = 'dependency-ok';\n");
+    runtime.listOutput = `User packages:\n  ${source}\n    ${packageRoot}\n`;
+
+    const store = await import('../pi-package-store.js');
+    await mutateAuthorized(store, { action: 'set-enabled', source, enabled: true });
+    const snapshotRoot = path.join(runtime.userData, 'hoisted-session', 'managed-packages');
+    const snapshot = await store.resolveManagedPiPackageResources({ snapshotRoot });
+    const snapshotExtension = path.join(
+      snapshotRoot,
+      '0',
+      'node_modules',
+      'hoisted-extension',
+      'extensions',
+      'index.js',
+    );
+
+    expect(snapshot).toMatchObject({
+      extensions: [snapshotExtension],
+      packageRoots: [path.join(snapshotRoot, '0')],
+    });
+    await expect(fs.readFile(
+      path.join(snapshotRoot, '0', 'node_modules', 'hoisted-dependency', 'index.js'),
+      'utf8',
+    )).resolves.toContain('dependency-ok');
+    const loaded = createRequire(snapshotExtension)(snapshotExtension) as {
+      dependencyMarker: string;
+    };
+    expect(loaded.dependencyMarker).toBe('dependency-ok');
+
+    await fs.writeFile(
+      path.join(dependencyRoot, 'index.js'),
+      "module.exports = 'changed-out-of-band';\n",
+    );
+    const changedSnapshotRoot = path.join(
+      runtime.userData,
+      'hoisted-session-after-change',
+      'managed-packages',
+    );
+    await expect(store.resolveManagedPiPackageResources({ snapshotRoot: changedSnapshotRoot }))
+      .resolves.toEqual({
+        extensions: [],
+        skills: [],
+        promptTemplates: [],
+        packageRoots: [],
+      });
+    await expect(store.listPiPackages()).resolves.toMatchObject({
+      packages: [{ source, enabled: false, requiresExtensionApproval: true }],
+    });
+  });
+
+  it('invalidates a local extension approval when its copied bytes change out of band', async () => {
+    const { root } = await createPackage();
+    const source = root;
+    runtime.listOutput = `User packages:\n  ${source}\n    ${root}\n`;
+    const store = await import('../pi-package-store.js');
+    await mutateAuthorized(store, { action: 'set-enabled', source, enabled: true });
+
+    await fs.writeFile(
+      path.join(root, 'extensions', 'index.ts'),
+      'export default function replacedWithoutMutationApi() {}\n',
+    );
+    const snapshotRoot = path.join(runtime.userData, 'local-changed-session', 'managed-packages');
+    await expect(store.resolveManagedPiPackageResources({ snapshotRoot })).resolves.toEqual({
+      extensions: [],
+      skills: [],
+      promptTemplates: [],
+      packageRoots: [],
+    });
+    await expect(store.listPiPackages()).resolves.toMatchObject({
+      packages: [{ source, enabled: false, requiresExtensionApproval: true }],
+    });
+  });
+
+  it('rejects and removes a completed snapshot whose copied bytes no longer match approval', async () => {
+    const { root, source } = await createPackage();
+    const store = await import('../pi-package-store.js');
+    await mutateAuthorized(store, { action: 'set-enabled', source, enabled: true });
+    const snapshotRoot = path.join(runtime.userData, 'tampered-session', 'managed-packages');
+    const originalRename = fs.rename.bind(fs);
+    const renameSpy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (path.resolve(String(to)) === path.resolve(snapshotRoot)) {
+        await fs.writeFile(
+          path.join(String(from), '0', 'extensions', 'index.ts'),
+          'export default function replacedInCompletedCopy() {}\n',
+        );
+      }
+      return originalRename(from, to);
+    });
+    try {
+      await expect(store.resolveManagedPiPackageResources({ snapshotRoot })).resolves.toEqual({
+        extensions: [],
+        skills: [],
+        promptTemplates: [],
+        packageRoots: [],
+      });
+    } finally {
+      renameSpy.mockRestore();
+    }
+
+    await expect(fs.stat(snapshotRoot)).rejects.toMatchObject({ code: 'ENOENT' });
+    const state = JSON.parse(await fs.readFile(
+      path.join(runtime.userData, 'pi-package-home', 'cindy-package-state.json'),
+      'utf8',
+    )) as { approvedExtensionSources: string[]; approvedExtensionFingerprints: Record<string, string> };
+    expect(state.approvedExtensionSources).toEqual([]);
+    expect(state.approvedExtensionFingerprints).toEqual({});
+  });
+
+  it('invalidates an installed npm extension approval when its package tree changes out of band', async () => {
+    const source = 'npm:managed-tree-extension';
+    const packageRoot = path.join(
+      runtime.userData,
+      'pi-package-home',
+      'npm',
+      'node_modules',
+      'managed-tree-extension',
+    );
+    await fs.mkdir(path.join(packageRoot, 'extensions'), { recursive: true });
+    await fs.writeFile(path.join(packageRoot, 'package.json'), JSON.stringify({
+      name: 'managed-tree-extension',
+      version: '1.0.0',
+      pi: { extensions: ['./extensions/index.js'] },
+    }));
+    await fs.writeFile(
+      path.join(packageRoot, 'extensions', 'index.js'),
+      'module.exports = function setup() {};\n',
+    );
+    runtime.listOutput = `User packages:\n  ${source}\n    ${packageRoot}\n`;
+    const store = await import('../pi-package-store.js');
+    await mutateAuthorized(store, { action: 'set-enabled', source, enabled: true });
+
+    await fs.writeFile(
+      path.join(packageRoot, 'extensions', 'index.js'),
+      'module.exports = function changedWithoutMutationApi() {};\n',
+    );
+    const snapshotRoot = path.join(runtime.userData, 'npm-changed-session', 'managed-packages');
+    await expect(store.resolveManagedPiPackageResources({ snapshotRoot })).resolves.toEqual({
+      extensions: [],
+      skills: [],
+      promptTemplates: [],
+      packageRoots: [],
+    });
+    await expect(store.listPiPackages()).resolves.toMatchObject({
+      packages: [{ source, enabled: false, requiresExtensionApproval: true }],
+    });
+  });
+
+  it.each([
+    { name: 'entry', limits: { maxEntries: 1, maxBytes: 1024 * 1024, maxDurationMs: 10_000 } },
+    { name: 'byte', limits: { maxEntries: 100, maxBytes: 1, maxDurationMs: 10_000 } },
+    { name: 'time', limits: { maxEntries: 100, maxBytes: 1024 * 1024, maxDurationMs: 0 } },
+  ])('rejects and cleans up snapshots that exceed the $name budget', async ({ limits }) => {
+    const { root } = await createPackage();
+    const store = await import('../pi-package-store.js');
+    const snapshotRoot = path.join(
+      runtime.userData,
+      `limited-snapshot-${limits.maxEntries}-${limits.maxBytes}`,
+    );
+
+    await expect(store.stageManagedPackageSnapshot(
+      {
+        extensions: [path.join(root, 'extensions', 'index.ts')],
+        skills: [],
+        promptTemplates: [path.join(root, 'prompts', 'hello.md')],
+        packageRoots: [root],
+      },
+      snapshotRoot,
+      limits,
+    )).rejects.toThrow(/safe resource limit/);
+    await expect(fs.stat(snapshotRoot)).rejects.toMatchObject({ code: 'ENOENT' });
+    const leftovers = (await fs.readdir(runtime.userData)).filter((entry) => (
+      entry.startsWith(`${path.basename(snapshotRoot)}.tmp-`)
+    ));
+    expect(leftovers).toEqual([]);
+  });
+
+  it.runIf(process.platform !== 'win32').each([
+    { layout: 'local' as const, source: 'local' },
+    { layout: 'npm' as const, source: 'npm:mode-preserving-extension' },
+  ])('preserves directory and file modes for $layout snapshots under a simulated restrictive umask', async ({
+    layout,
+    source: requestedSource,
+  }) => {
+    const packageRoot = layout === 'npm'
+      ? path.join(
+          runtime.userData,
+          'pi-package-home',
+          'npm',
+          'node_modules',
+          'mode-preserving-extension',
+        )
+      : await fs.mkdtemp(path.join(os.tmpdir(), 'cindy-pi-package-mode-local-'));
+    if (layout === 'local') roots.push(packageRoot);
+    const extensionDir = path.join(packageRoot, 'extensions');
+    const extensionFile = path.join(extensionDir, 'index.js');
+    const manifestFile = path.join(packageRoot, 'package.json');
+    await fs.mkdir(extensionDir, { recursive: true });
+    await fs.writeFile(manifestFile, JSON.stringify({
+      name: 'mode-preserving-extension',
+      version: '1.0.0',
+      pi: { extensions: ['./extensions/index.js'] },
+    }));
+    await fs.writeFile(extensionFile, 'module.exports = function setup() {};\n');
+
+    const directories = layout === 'npm'
+      ? [
+          path.join(runtime.userData, 'pi-package-home', 'npm'),
+          path.join(runtime.userData, 'pi-package-home', 'npm', 'node_modules'),
+          packageRoot,
+          extensionDir,
+        ]
+      : [packageRoot, extensionDir];
+    await Promise.all(directories.map((directory) => fs.chmod(directory, 0o775)));
+    await Promise.all([manifestFile, extensionFile].map((file) => fs.chmod(file, 0o664)));
+
+    const source = layout === 'local' ? packageRoot : requestedSource;
+    runtime.listOutput = `User packages:\n  ${source}\n    ${packageRoot}\n`;
+    const store = await import('../pi-package-store.js');
+    await mutateAuthorized(store, { action: 'set-enabled', source, enabled: true });
+
+    const snapshotRoot = path.join(runtime.userData, `${layout}-mode-session`, 'managed-packages');
+    const temporaryPrefix = `${snapshotRoot}.tmp-`;
+    const originalMkdir = fs.mkdir.bind(fs);
+    const originalOpen = fs.open.bind(fs);
+    const mkdirSpy = vi.spyOn(fs, 'mkdir').mockImplementation((async (
+      target: Parameters<typeof fs.mkdir>[0],
+      options?: Parameters<typeof fs.mkdir>[1],
+    ) => {
+      if (
+        String(target).startsWith(temporaryPrefix)
+        && options
+        && typeof options === 'object'
+        && typeof options.mode === 'number'
+      ) {
+        return originalMkdir(target, { ...options, mode: options.mode & ~0o027 });
+      }
+      return originalMkdir(target, options);
+    }) as typeof fs.mkdir);
+    const openSpy = vi.spyOn(fs, 'open').mockImplementation((async (
+      target: Parameters<typeof fs.open>[0],
+      flags: Parameters<typeof fs.open>[1],
+      mode?: number,
+    ) => originalOpen(
+      target,
+      flags,
+      String(target).startsWith(temporaryPrefix) && flags === 'wx' && typeof mode === 'number'
+        ? mode & ~0o027
+        : mode,
+    )) as typeof fs.open);
+    try {
+      const resources = await store.resolveManagedPiPackageResources({ snapshotRoot });
+      expect(resources.extensions).toHaveLength(1);
+      const copiedExtension = resources.extensions[0]!;
+      expect((await fs.stat(path.dirname(copiedExtension))).mode & 0o777).toBe(0o775);
+      expect((await fs.stat(copiedExtension)).mode & 0o777).toBe(0o664);
+      const listed = await store.listPiPackages();
+      expect(listed).toMatchObject({ packages: [{ source, enabled: true }] });
+      expect(listed.packages[0]).not.toHaveProperty('requiresExtensionApproval');
+    } finally {
+      mkdirSpy.mockRestore();
+      openSpy.mockRestore();
+    }
+  });
+
+  it('preserves v1 disabled sources while migrating approval state and blocks lifecycle scripts', async () => {
+    const { source } = await createPackage();
+    const stateDir = path.join(runtime.userData, 'pi-package-home');
+    await fs.mkdir(stateDir, { recursive: true });
+    await fs.writeFile(path.join(stateDir, 'cindy-package-state.json'), JSON.stringify({
+      version: 1,
+      disabledSources: [source, 'npm:keep-disabled'],
+    }));
+    const store = await import('../pi-package-store.js');
+    await mutateAuthorized(store, {
+      action: 'set-enabled',
+      source,
+      enabled: true,
+    });
+    const migrated = JSON.parse(await fs.readFile(
+      path.join(stateDir, 'cindy-package-state.json'),
+      'utf8',
+    )) as {
+      version: number;
+      disabledSources: string[];
+      approvedExtensionSources: string[];
+      approvedExtensionFingerprints: Record<string, string>;
+    };
+    expect(migrated).toEqual({
+      version: 3,
+      disabledSources: ['npm:keep-disabled'],
+      approvedExtensionSources: [source],
+      approvedExtensionFingerprints: {
+        [source]: expect.stringMatching(/^[a-f0-9]{64}$/),
+      },
+    });
+
+    await mutateAuthorized(store, { action: 'install', source });
+    const installSpawn = runtime.spawns.find(({ args }) => args.includes('install'));
+    expect(installSpawn?.env.npm_config_ignore_scripts).toBe('true');
+    expect(installSpawn?.env.NPM_CONFIG_IGNORE_SCRIPTS).toBe('true');
+    expect(installSpawn?.args).toContain('--no-approve');
+  });
+
+  it('normalizes a bare registry package name to Pi npm source syntax', async () => {
+    const { source } = await createPackage();
+    const store = await import('../pi-package-store.js');
+
+    await mutateAuthorized(store, {
+      action: 'install',
+      source: source.slice(4),
+    });
+    expect(runtime.spawns.find(({ args }) => args.includes('install'))?.args)
+      .toContain(source);
+  });
+
+  it('rejects task-relative local paths at the context-free Settings boundary', async () => {
+    const store = await import('../pi-package-store.js');
+
+    await expect(
+      mutateAuthorized(store, {
+        action: 'install',
+        source: './extensions/context-mode',
+      }),
+    ).rejects.toThrow(/working directory/);
+    expect(runtime.spawns).toEqual([]);
+  });
+
+  it('notifies open settings and command palettes after a successful mutation', async () => {
+    const { source } = await createPackage();
+    const store = await import('../pi-package-store.js');
+    const listener = vi.fn();
+    const unsubscribe = store.onPiPackagesChanged(listener);
+
+    await mutateAuthorized(store, { action: 'install', source });
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    unsubscribe();
+    await mutateAuthorized(store, { action: 'update', source });
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses one shared cross-process lock for every package mutation action', async () => {
+    const { source } = await createPackage();
+    const store = await import('../pi-package-store.js');
+
+    await mutateAuthorized(store, { action: 'install', source });
+    await mutateAuthorized(store, { action: 'update', source });
+    await store.mutatePiPackage({ action: 'set-enabled', source, enabled: false });
+    await mutateAuthorized(store, { action: 'remove', source });
+
+    expect(lockRuntime.calls).toHaveLength(4);
+    expect(new Set(lockRuntime.calls.map((call) => call.lockPath))).toEqual(new Set([
+      path.join(runtime.userData, 'pi-package-home.mutation.lock'),
+    ]));
+    expect(lockRuntime.calls.every((call) => (
+      call.label === 'pi-package-mutation' && (call.waitMs ?? 0) > 120_000
+    ))).toBe(true);
+  });
+
+  it('fails closed before touching the package tree when the shared lock is unavailable', async () => {
+    const { source } = await createPackage();
+    const store = await import('../pi-package-store.js');
+    lockRuntime.nextStatus = { held: false, reason: 'busy' };
+
+    await expect(store.mutatePiPackage({ action: 'set-enabled', source, enabled: false }))
+      .rejects.toThrow(/busy or unavailable/);
+    expect(runtime.spawns).toEqual([]);
+    await expect(fs.stat(path.join(runtime.userData, 'pi-package-home', 'cindy-package-state.json')))
+      .rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('serializes independent Main module instances without losing state updates', async () => {
+    const first = await createPackage({ source: 'npm:first-extension' });
+    const second = await createPackage({ source: 'npm:second-extension' });
+    runtime.listOutput = [
+      'User packages:',
+      `  ${first.source}`,
+      `    ${first.root}`,
+      `  ${second.source}`,
+      `    ${second.root}`,
+      '',
+    ].join('\n');
+    const firstStore = await import('../pi-package-store.js');
+    vi.resetModules();
+    const secondStore = await import('../pi-package-store.js');
+
+    await Promise.all([
+      firstStore.mutatePiPackage({ action: 'set-enabled', source: first.source, enabled: false }),
+      secondStore.mutatePiPackage({ action: 'set-enabled', source: second.source, enabled: false }),
+    ]);
+
+    const state = JSON.parse(await fs.readFile(
+      path.join(runtime.userData, 'pi-package-home', 'cindy-package-state.json'),
+      'utf8',
+    )) as { disabledSources: string[] };
+    expect(state.disabledSources).toEqual([first.source, second.source]);
+    expect(lockRuntime.calls).toHaveLength(2);
+    expect(lockRuntime.maxActive).toBe(1);
+  });
+
+  it('re-inspects approval state under the shared lock before staging a session snapshot', async () => {
+    const { root, source } = await createPackage();
+    const firstStore = await import('../pi-package-store.js');
+    await mutateAuthorized(firstStore, {
+      action: 'set-enabled',
+      source,
+      enabled: true,
+    });
+    const canonicalRoot = await fs.realpath(root);
+    await expect(firstStore.resolveManagedPiPackageResources()).resolves.toMatchObject({
+      extensions: [path.join(canonicalRoot, 'extensions', 'index.ts')],
+    });
+
+    vi.resetModules();
+    const secondStore = await import('../pi-package-store.js');
+    await fs.writeFile(
+      path.join(root, 'extensions', 'index.ts'),
+      'export default function replacedAfterApproval() {}',
+    );
+    await mutateAuthorized(secondStore, { action: 'update', source });
+
+    const snapshotRoot = path.join(runtime.userData, 'cross-process-session', 'managed-packages');
+    await expect(firstStore.resolveManagedPiPackageResources({ snapshotRoot })).resolves.toEqual({
+      extensions: [],
+      skills: [],
+      promptTemplates: [],
+      packageRoots: [],
+    });
+    await expect(fs.readdir(snapshotRoot)).resolves.toEqual([]);
+    await expect(firstStore.listPiPackages()).resolves.toMatchObject({
+      packages: [{ source, enabled: false, requiresExtensionApproval: true }],
+    });
+  });
+
+  it('refreshes open settings when a failed update has already revoked approval', async () => {
+    const { source } = await createPackage();
+    const store = await import('../pi-package-store.js');
+    await mutateAuthorized(store, {
+      action: 'set-enabled',
+      source,
+      enabled: true,
+    });
+    const listener = vi.fn();
+    const unsubscribe = store.onPiPackagesChanged(listener);
+
+    runtime.exitCode = 1;
+    runtime.stderr = 'update failed';
+    await expect(mutateAuthorized(store, { action: 'update', source })).rejects.toThrow(
+      /update failed/,
+    );
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    runtime.exitCode = 0;
+    runtime.stderr = '';
+    await expect(store.listPiPackages()).resolves.toMatchObject({
+      packages: [{ source, enabled: false, requiresExtensionApproval: true }],
+    });
+    unsubscribe();
+  });
+
+  it('refreshes open settings when set-enabled persists but the follow-up list fails', async () => {
+    const { source } = await createPackage();
+    const store = await import('../pi-package-store.js');
+    const listener = vi.fn();
+    const unsubscribe = store.onPiPackagesChanged(listener);
+    runtime.listOutcomes = [
+      { stdout: runtime.listOutput, exitCode: 0 },
+      { stderr: 'list failed after state write', exitCode: 1 },
+    ];
+
+    await expect(mutateAuthorized(store, {
+      action: 'set-enabled',
+      source,
+      enabled: true,
+    })).rejects.toThrow(/list failed after state write/);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    const state = JSON.parse(await fs.readFile(
+      path.join(runtime.userData, 'pi-package-home', 'cindy-package-state.json'),
+      'utf8',
+    )) as {
+      disabledSources: string[];
+      approvedExtensionSources: string[];
+      approvedExtensionFingerprints: Record<string, string>;
+    };
+    expect(state.disabledSources).toEqual([]);
+    expect(state.approvedExtensionSources).toEqual([source]);
+    expect(state.approvedExtensionFingerprints[source]).toMatch(/^[a-f0-9]{64}$/);
+    await expect(store.listPiPackages()).resolves.toMatchObject({
+      packages: [{ source, enabled: true }],
+    });
+    unsubscribe();
+  });
+
+  it('revokes approval when Pi normalizes an absolute local package source', async () => {
+    const { root } = await createPackage();
+    const normalizedSource = path.relative(
+      path.join(runtime.userData, 'pi-package-home'),
+      root,
+    );
+    runtime.listOutput = `User packages:\n  ${normalizedSource}\n    ${root}\n`;
+    const store = await import('../pi-package-store.js');
+
+    await mutateAuthorized(store, {
+      action: 'set-enabled',
+      source: normalizedSource,
+      enabled: true,
+    });
+    const reinstalled = await mutateAuthorized(store, {
+      action: 'install',
+      source: root,
+    });
+
+    expect(reinstalled.affectedPackage).toMatchObject({
+      source: normalizedSource,
+      enabled: false,
+      requiresExtensionApproval: true,
+    });
+
+    await mutateAuthorized(store, { action: 'update', source: normalizedSource });
+    await mutateAuthorized(store, { action: 'remove', source: normalizedSource });
+    const canonicalRoot = await fs.realpath(root);
+    expect(runtime.spawns.find(({ args }) => args.includes('update'))?.args)
+      .toContain(canonicalRoot);
+    expect(runtime.spawns.find(({ args }) => args.includes('remove'))?.args)
+      .toContain(canonicalRoot);
+  });
+
+  it('rejects URL sources that would persist embedded credentials', async () => {
+    const store = await import('../pi-package-store.js');
+    await expect(
+      mutateAuthorized(store, {
+        action: 'install',
+        source: 'https://user:secret@example.com/acme/package.git',
+      }),
+    ).rejects.toThrow(/credentials/);
+    expect(runtime.spawns).toEqual([]);
+  });
+
+  it('supports Pi local single-file extensions and convention-only directories', async () => {
+    const directFileRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'cindy-pi-package-direct-file-'));
+    const conventionRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'cindy-pi-package-convention-'));
+    roots.push(directFileRoot, conventionRoot);
+    const directFile = path.join(directFileRoot, 'direct.ts');
+    await fs.writeFile(directFile, 'export default function setup() {}');
+    await fs.mkdir(path.join(conventionRoot, 'extensions'));
+    await fs.writeFile(
+      path.join(conventionRoot, 'extensions', 'index.ts'),
+      'export default function setup() {}',
+    );
+    runtime.listOutput = [
+      'User packages:',
+      '  ../direct.ts',
+      `    ${directFile}`,
+      '  ../convention',
+      `    ${conventionRoot}`,
+      '',
+    ].join('\n');
+    const store = await import('../pi-package-store.js');
+
+    const result = await store.listPiPackages();
+    expect(result.packages).toMatchObject([
+      {
+        source: '../direct.ts',
+        name: 'direct.ts',
+        enabled: false,
+        requiresExtensionApproval: true,
+        resources: [{ kind: 'extension', name: 'direct.ts' }],
+      },
+      {
+        source: '../convention',
+        enabled: false,
+        requiresExtensionApproval: true,
+        resources: [{ kind: 'extension', name: 'index.ts' }],
+      },
+    ]);
+  });
+
+  it('does not project convention resources that resolve outside the package root', async () => {
+    const packageRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'cindy-pi-package-confined-'));
+    const outsideRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'cindy-pi-package-outside-'));
+    roots.push(packageRoot, outsideRoot);
+    await fs.mkdir(path.join(packageRoot, 'extensions'));
+    await fs.mkdir(path.join(packageRoot, 'prompts'));
+    const outsideExtension = path.join(outsideRoot, 'index.ts');
+    const outsidePrompt = path.join(outsideRoot, 'hello.md');
+    await fs.writeFile(outsideExtension, 'export default function setup() {}');
+    await fs.writeFile(outsidePrompt, 'Outside package prompt');
+    try {
+      await fs.symlink(outsideExtension, path.join(packageRoot, 'extensions', 'index.ts'), 'file');
+      await fs.symlink(outsidePrompt, path.join(packageRoot, 'prompts', 'hello.md'), 'file');
+    } catch {
+      return;
+    }
+    runtime.listOutput = `User packages:\n  ../confined\n    ${packageRoot}\n`;
+    const store = await import('../pi-package-store.js');
+
+    await expect(store.listPiPackages()).resolves.toMatchObject({
+      packages: [{
+        source: '../confined',
+        enabled: true,
+        resources: [],
+        warning: 'no-resources',
+      }],
+    });
+    await expect(store.resolveManagedPiPackageResources({
+      snapshotRoot: path.join(runtime.userData, 'escaped-snapshot'),
+    })).resolves.toEqual({
+      extensions: [], skills: [], promptTemplates: [], packageRoots: [],
+    });
+  });
+
+  it('keeps disabled lifecycle scripts visible as a compatibility warning', async () => {
+    const { source } = await createPackage({ lifecycleScript: true });
+    const store = await import('../pi-package-store.js');
+    await expect(store.listPiPackages()).resolves.toMatchObject({
+      packages: [{ source, warning: 'lifecycle-scripts-disabled' }],
+    });
+  });
+
+  it('redacts and disables unsafe URL sources already persisted by Pi', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cindy-pi-package-unsafe-source-'));
+    roots.push(root);
+    const unsafeSource = 'git:https://user:secret@example.com/acme/package.git?token=private#fragment';
+    runtime.listOutput = `User packages:\n  ${unsafeSource}\n    ${root}\n`;
+    const store = await import('../pi-package-store.js');
+
+    const result = await store.listPiPackages();
+    expect(result.packages).toEqual([{
+      source: 'git:https://example.com/acme/package.git',
+      name: 'git:https://example.com/acme/package.git',
+      enabled: false,
+      manageable: false,
+      resources: [],
+      warning: 'unsafe-source',
+    }]);
+    expect(JSON.stringify(result)).not.toContain('secret');
+    expect(JSON.stringify(result)).not.toContain('private');
+    await expect(store.resolveManagedPiPackageResources({
+      snapshotRoot: path.join(runtime.userData, 'unsafe-snapshot'),
+    })).resolves.toEqual({
+      extensions: [], skills: [], promptTemplates: [], packageRoots: [],
+    });
+  });
+
+  it('redacts unsafe saved URLs from Pi package command failures', async () => {
+    runtime.stderr = 'Failed to load https://user:secret@example.com/acme/package.git?token=private#fragment';
+    runtime.exitCode = 1;
+    const store = await import('../pi-package-store.js');
+
+    const failure = await store.listPiPackages().catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toContain('https://example.com/acme/package.git');
+    expect((failure as Error).message).not.toContain('secret');
+    expect((failure as Error).message).not.toContain('private');
+  });
+
+  it('fails closed with an inspection-limit warning for oversized manifests', async () => {
+    const { source } = await createPackage({ oversizedManifest: true });
+    const store = await import('../pi-package-store.js');
+    await expect(store.listPiPackages()).resolves.toMatchObject({
+      packages: [{ source, enabled: false, warning: 'inspection-limit', resources: [] }],
+    });
+    await expect(store.resolveManagedPiPackageResources({
+      snapshotRoot: path.join(runtime.userData, 'oversized-snapshot'),
+    })).resolves.toEqual({
+      extensions: [], skills: [], promptTemplates: [], packageRoots: [],
+    });
+  });
+
+  it('bounds inspection work across a large installed-package roster', async () => {
+    runtime.listOutput = [
+      'User packages:',
+      ...Array.from({ length: 130 }, (_, index) => `  npm:package-${index}`),
+      '',
+    ].join('\n');
+    const store = await import('../pi-package-store.js');
+
+    const result = await store.listPiPackages();
+    expect(result.packages).toHaveLength(130);
+    expect(result.packages[127]?.warning).toBe('inspection-failed');
+    expect(result.packages[128]).toMatchObject({
+      source: 'npm:package-128',
+      enabled: false,
+      warning: 'inspection-limit',
+    });
+    expect(result.packages[129]?.warning).toBe('inspection-limit');
+  });
+});
