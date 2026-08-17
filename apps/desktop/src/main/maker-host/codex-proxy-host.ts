@@ -1397,7 +1397,22 @@ const XAI_SUPPORTED_TOOL_TYPES = new Set([
   'shell',
 ]);
 
-function sanitizeXaiTools(body: Record<string, unknown>): Record<string, unknown> | null {
+function xaiToolChoiceReferencesRemovedTool(
+  toolChoice: unknown,
+  tools: readonly unknown[],
+): boolean {
+  if (!isPlainObject(toolChoice) || typeof toolChoice.type !== 'string') return false;
+  return !tools.some((tool) => {
+    if (!isPlainObject(tool) || tool.type !== toolChoice.type) return false;
+    if (toolChoice.type !== 'function') return true;
+    return typeof toolChoice.name === 'string' && tool.name === toolChoice.name;
+  });
+}
+
+function sanitizeXaiTools(
+  body: Record<string, unknown>,
+  options: { preserveNoneToolChoice?: boolean; preserveSerialToolCalls?: boolean } = {},
+): Record<string, unknown> | null {
   if (!Array.isArray(body.tools)) return null;
 
   let changed = false;
@@ -1408,6 +1423,12 @@ function sanitizeXaiTools(body: Record<string, unknown>): Record<string, unknown
       continue;
     }
     if (tool.type === 'web_search') {
+      // A cache-only request must not silently become a live web-search request
+      // just because xAI/Grok cannot represent external_web_access=false.
+      if (tool.external_web_access === false) {
+        changed = true;
+        continue;
+      }
       const nextTool: Record<string, unknown> = { type: 'web_search' };
       for (const key of ['filters', 'enable_image_understanding', 'enable_image_search']) {
         if (key in tool) nextTool[key] = tool[key];
@@ -1421,8 +1442,20 @@ function sanitizeXaiTools(body: Record<string, unknown>): Record<string, unknown
   if (!changed) return null;
 
   const next: Record<string, unknown> = { ...body };
-  if (tools.length > 0) next.tools = tools;
-  else delete next.tools;
+  if (tools.length > 0) {
+    next.tools = tools;
+    if (xaiToolChoiceReferencesRemovedTool(next.tool_choice, tools)) next.tool_choice = 'auto';
+  } else {
+    delete next.tools;
+    if (!(options.preserveNoneToolChoice && next.tool_choice === 'none')) {
+      delete next.tool_choice;
+    }
+    // first-party xAI 会在 sanitize 之后重新注入 x_search;调用方显式要求串行
+    // (parallel_tool_calls:false)时保留该标记,避免补回的工具恢复成可并行调用。
+    if (!(options.preserveSerialToolCalls && next.parallel_tool_calls === false)) {
+      delete next.parallel_tool_calls;
+    }
+  }
   return next;
 }
 
@@ -1783,7 +1816,10 @@ function createXaiResponsesCompatTransform(): RequestTransform {
     if (current) changed = true;
     else current = body;
 
-    const withSanitizedTools = sanitizeXaiTools(current);
+    const withSanitizedTools = sanitizeXaiTools(current, {
+      preserveNoneToolChoice: true,
+      preserveSerialToolCalls: true,
+    });
     if (withSanitizedTools) {
       current = withSanitizedTools;
       changed = true;
@@ -1793,7 +1829,18 @@ function createXaiResponsesCompatTransform(): RequestTransform {
     // 保证注入项不会被同一轮的裁剪逻辑改形或丢掉。
     // Guardian must retain xAI's schema/input compatibility, but it must not
     // gain provider-hosted search tools while reviewing another action.
-    if (!guardianParentThreadIdFromHeaders(ctx.headers)) {
+    // 调用方声明了 cache-only 搜索(xAI 无法表达 external_web_access=false,已被
+    // sanitize 摘掉)时,绝不能靠重新注入 x_search 把"禁止实时外网搜索"扩大成
+    // 可实时搜 X——无论该禁令是否以强制 tool_choice 表达,都跳过注入。
+    const cacheOnlySearchProhibited =
+      Array.isArray(body.tools) &&
+      body.tools.some(
+        (tool) =>
+          isPlainObject(tool) &&
+          tool.type === 'web_search' &&
+          tool.external_web_access === false,
+      );
+    if (!guardianParentThreadIdFromHeaders(ctx.headers) && !cacheOnlySearchProhibited) {
       const withServerSideTools = ensureXaiServerSideTools(current);
       if (withServerSideTools) {
         current = withServerSideTools;
@@ -1813,6 +1860,32 @@ function createXaiResponsesCompatTransform(): RequestTransform {
       changed = true;
     }
     return changed ? current : null;
+  };
+}
+
+/**
+ * The XD Gateway also exposes Grok models under the `x-ai/` namespace. They
+ * stay on the gateway route (unlike the first-party `xai/` OAuth provider),
+ * but the upstream Grok Responses schema still rejects Codex namespace tools.
+ * Keep this transform deliberately narrow: gateway routing and the model
+ * namespace must both match before applying the same tool-shape cleanup.
+ */
+function createGatewayGrokResponsesCompatTransform(): RequestTransform {
+  return (body, ctx) => {
+    if (!isPlainObject(body)) return null;
+    const sessionId = sessionIdFromTransformCtx(ctx);
+    const explicitProviderId = sessionId ? getSessionProvider(sessionId) : null;
+    const inferredProviderId =
+      explicitProviderId ?? (typeof body.model === 'string' ? inferProviderIdForModel(body.model, 'codex') : null);
+    const wireModel = typeof body.model === 'string' ? body.model : undefined;
+    if (
+      inferredProviderId !== 'xd'
+      || !wireModel?.startsWith('x-ai/grok')
+      || !providerRoutingServesWireModel('xd', 'codex', wireModel)
+    ) {
+      return null;
+    }
+    return sanitizeXaiTools(body);
   };
 }
 
@@ -2325,6 +2398,7 @@ function createTransformRequestChain(
     createCrossProviderCompactionCompatTransform(),
     createStrictGatewayHistoryCompatTransform(),
     createXaiResponsesCompatTransform(),
+    createGatewayGrokResponsesCompatTransform(),
     createByteDanceSeedResponsesCompatTransform(),
     createMiniMaxResponsesCompatTransform(),
     createProviderModelRewriteTransform(),
