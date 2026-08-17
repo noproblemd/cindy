@@ -6,7 +6,11 @@ import {
   insertAtResource,
   insertSlashCommand,
   mergeSlashCommands,
+  projectSlashCommandsInText,
+  restoreSlashCommandRuntimeAlias,
   serializeAtResource,
+  slashCommandDisplayLabel,
+  slashCommandRuntimePrefixLength,
 } from '../composerPalette.js';
 
 describe('shared composer palette model', () => {
@@ -97,5 +101,31 @@ describe('shared composer palette model', () => {
       .toBe('@.claude/agents/reviewer.md');
     expect(serializeAtResource({ type: 'file', name: 'design notes.md', relPath: 'docs/design notes.md' }))
       .toBe('@"docs/design notes.md"');
+  });
+
+  it('projects Pi runtime /skill: aliases to the human slash label', () => {
+    expect(slashCommandDisplayLabel('/skill:git')).toBe('/git');
+    expect(slashCommandDisplayLabel('/git')).toBe('/git');
+    expect(slashCommandDisplayLabel('/compact')).toBe('/compact');
+    expect(projectSlashCommandsInText('/skill:git follow-up')).toBe('/skill:git follow-up');
+    expect(projectSlashCommandsInText('/skill:git follow-up', [{ start: 0, end: 10 }])).toBe(
+      '/git follow-up',
+    );
+    expect(
+      restoreSlashCommandRuntimeAlias('/skill:git follow-up', '/git please review'),
+    ).toBe('/skill:git please review');
+    expect(restoreSlashCommandRuntimeAlias('/skill:git follow-up', '/help')).toBe('/help');
+    expect(
+      slashCommandRuntimePrefixLength('/skill:git', {
+        name: 'git',
+        runtimeCommandName: 'skill:git',
+      }),
+    ).toBe(6);
+    expect(
+      slashCommandRuntimePrefixLength('/git', {
+        name: 'git',
+        runtimeCommandName: 'skill:git',
+      }),
+    ).toBe(0);
   });
 });

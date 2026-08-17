@@ -97,6 +97,70 @@ export function insertSlashCommand(
   return `${text.slice(0, trigger.from)}/${command.name} `;
 }
 
+/** Pi runtime invocation is `/skill:name`. Display layer always shows `/name`. */
+const PI_SKILL_RUNTIME_TOKEN_RE = /^\/skill:(\S+)$/i;
+const PI_SKILL_RUNTIME_PREFIX = 'skill:';
+
+/** Project a stored slash token (`/skill:git` or `/git`) to the human label. */
+export function slashCommandDisplayLabel(commandText: string): string {
+  const match = commandText.match(PI_SKILL_RUNTIME_TOKEN_RE);
+  return match ? `/${match[1]}` : commandText;
+}
+
+/**
+ * Project confirmed slash runs in a message body to the human label.
+ * Without ranges, leave the text untouched — ordinary `/skill:foo` prose
+ * must not be rewritten.
+ */
+export function projectSlashCommandsInText(
+  text: string,
+  ranges?: readonly { start: number; end: number }[],
+): string {
+  if (!ranges || ranges.length === 0) return text;
+  let result = text;
+  const ordered = [...ranges].sort((a, b) => b.start - a.start);
+  for (const range of ordered) {
+    if (range.start < 0 || range.end > result.length || range.end <= range.start) continue;
+    const token = result.slice(range.start, range.end);
+    const display = slashCommandDisplayLabel(token);
+    if (display === token) continue;
+    result = `${result.slice(0, range.start)}${display}${result.slice(range.end)}`;
+  }
+  return result;
+}
+
+/**
+ * Put a displayed `/git ...` back to the stored `/skill:git ...` when the
+ * user is resending an edited Pi skill message. Leave other commands alone.
+ */
+export function restoreSlashCommandRuntimeAlias(
+  originalText: string,
+  editedText: string,
+): string {
+  const originalCommand = originalText.match(/^\/(\S+)/)?.[1];
+  const editedCommand = editedText.match(/^\/(\S+)/)?.[1];
+  if (!originalCommand || !editedCommand) return editedText;
+  if (!originalCommand.toLowerCase().startsWith(PI_SKILL_RUNTIME_PREFIX)) return editedText;
+  const humanName = originalCommand.slice(PI_SKILL_RUNTIME_PREFIX.length);
+  if (!humanName || editedCommand.toLowerCase() !== humanName.toLowerCase()) return editedText;
+  return `/${originalCommand}${editedText.slice(editedCommand.length + 1)}`;
+}
+
+/**
+ * Length of the hidden `skill:` run after `/` when the visible token is a Pi
+ * runtime alias. Zero when the document already uses the human name.
+ */
+export function slashCommandRuntimePrefixLength(
+  commandText: string,
+  command: { name?: string; runtimeCommandName?: string },
+): number {
+  const runtime = command.runtimeCommandName?.trim();
+  if (!runtime || !runtime.toLowerCase().startsWith(PI_SKILL_RUNTIME_PREFIX)) return 0;
+  const body = commandText.startsWith('/') ? commandText.slice(1) : commandText;
+  if (body.toLowerCase() !== runtime.toLowerCase()) return 0;
+  return PI_SKILL_RUNTIME_PREFIX.length;
+}
+
 export function insertAtResource(
   text: string,
   trigger: ComposerTrigger,
