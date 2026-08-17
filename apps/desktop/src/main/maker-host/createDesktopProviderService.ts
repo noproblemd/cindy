@@ -880,7 +880,7 @@ export function getDesktopSelectableCatalog(): Catalog {
   });
 }
 
-/** 进程内单例：注入 active-catalog（同步读）+ 实时连接状态读取器。 */
+/** 授权入口：迁移旧版 native provider 绑定后返回进程内单例。 */
 export function getDesktopProviderService(): ProviderService {
   const authState = getAuthState();
   const ownerId = getActiveAppSession().dataOwnerId;
@@ -898,6 +898,16 @@ export function getDesktopProviderService(): ProviderService {
       xai: getProviderSecretStore().has('xai'),
     });
   }
+  return getOrCreateDesktopProviderService();
+}
+
+/** 纯读入口；调用方仍须传 allowSideEffects: false。 */
+export function getDesktopProviderServiceReadOnly(): ProviderService {
+  return getOrCreateDesktopProviderService();
+}
+
+/** 构造单例，不执行凭证或绑定写入。 */
+function getOrCreateDesktopProviderService(): ProviderService {
   if (singleton) return singleton;
   singleton = createProviderService({
     getCatalog: getDesktopSelectableCatalog,

@@ -5,7 +5,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { XdtHelperToolRegistry } from '../lizi_xdtHelperToolRegistry.js';
 import type { XdtHelperToolResult } from '../lizi_xdtHelperToolRegistry.js';
 import { registerCreateWorkersTool } from '../xdt-helper/create_workers.js';
-import type { CreateWorkerDeps, CreateWorkerSpec } from '../xdt-helper/create_worker.js';
+import {
+  createWorkerSpecSchema,
+  type CreateWorkerDeps,
+  type CreateWorkerSpec,
+} from '../xdt-helper/create_worker.js';
 
 function parse(result: XdtHelperToolResult) {
   const [block] = result.content;
@@ -61,6 +65,19 @@ describe('create_workers tool', () => {
 
     expect(registry.get('create_workers')?.description).toContain(
       '用户一次要求创建多个 Worker 时必须使用本工具，不要并行或连续多次调用 create_worker。',
+    );
+    expect(registry.get('create_workers')?.description).toContain('route_provider_id');
+    expect(registry.get('create_workers')?.description).toContain(
+      '旧 host 可能缺失这些可选回执字段',
+    );
+    expect(registry.get('create_workers')?.description).toContain(
+      'WORKER_LIMIT_HARD_EXCEEDED 或 HOST_NOT_READY 后立即停止',
+    );
+    expect(registry.get('create_workers')?.description).toContain(
+      '每个 worker 可选传 provider_id（可单独传入或与 model 一起传入）',
+    );
+    expect(createWorkerSpecSchema.shape.provider_id.description).toContain(
+      '可单独传入或与 model 一起传入',
     );
   });
 
@@ -176,6 +193,28 @@ describe('create_workers tool', () => {
       expect.objectContaining({ label: 'worker_2', status: 'failed', error_code: 'DUPLICATE_LABEL' }),
       expect.objectContaining({ label: 'worker_3', status: 'created', worker_id: 'worker-id-2' }),
     ]);
+  });
+
+  it('passes and reports provider routes for each worker', async () => {
+    const createWorker = vi.fn<CreateWorkerDeps['createWorker']>(async () => ({
+      ...created(1, 8),
+      resolvedModel: 'gpt-5.5',
+      providerId: 'openai',
+      routeProviderId: 'openai',
+    }));
+    const registry = setup(createWorker);
+
+    const first = { ...worker(1), model: 'gpt-5.5', provider_id: 'openai' };
+    const second = { ...worker(2), model: 'gpt-5.5', provider_id: 'xd' };
+    const result = parse(await registry.call('create_workers', { workers: [first, second] }));
+
+    expect(createWorker).toHaveBeenNthCalledWith(1, expect.objectContaining({ providerId: 'openai' }));
+    expect(createWorker).toHaveBeenNthCalledWith(2, expect.objectContaining({ providerId: 'xd' }));
+    expect(result.results[0]).toMatchObject({
+      resolved_model: 'gpt-5.5',
+      provider_id: 'openai',
+      route_provider_id: 'openai',
+    });
   });
 
   it('reports consecutive non-limit failures without inventing created workers', async () => {
