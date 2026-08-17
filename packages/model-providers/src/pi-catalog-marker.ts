@@ -1,10 +1,56 @@
-import type { ProviderRuntimeModelConfig, ProviderWireProtocol } from './types.js';
+import type { PiModelApi, ProviderRuntimeModelConfig, ProviderWireProtocol } from './types.js';
 
-/** Pi treats an omitted wire protocol as its effective OpenAI Chat default. */
+/** Preserve omission as a distinct state: Pi has no implicit protocol default. */
 export function effectivePiWireProtocol(
   value: ProviderWireProtocol | undefined,
-): ProviderWireProtocol {
-  return value ?? 'openai-chat';
+): ProviderWireProtocol | undefined {
+  return value;
+}
+
+interface PiProtocolModelLike {
+  piApi?: PiModelApi;
+  route?: { baseUrl?: string; wireProtocol: ProviderWireProtocol };
+}
+
+export interface ResolvedPiModelRoute {
+  baseUrl: string;
+  wireProtocol: ProviderWireProtocol;
+}
+
+/**
+ * Resolve the portable Pi model API to the provider wire protocol used by host-side probes and
+ * visual requests. A model override is authoritative over a route/provider default. Google uses
+ * a native Pi SDK surface that these HTTP bridges do not implement, so it fails closed here.
+ */
+export function resolvePiModelWireProtocol(
+  model: PiProtocolModelLike | undefined,
+  providerDefault: ProviderWireProtocol | undefined,
+): ProviderWireProtocol | null {
+  switch (model?.piApi) {
+    case 'anthropic-messages':
+      return 'anthropic-messages';
+    case 'openai-responses':
+      return 'openai-responses';
+    case 'openai-completions':
+      return 'openai-chat';
+    case 'google-generative-ai':
+      return null;
+    default:
+      return model?.route?.wireProtocol ?? providerDefault ?? null;
+  }
+}
+
+/** Resolve the effective HTTP target as one unit so protocol and endpoint cannot drift apart. */
+export function resolvePiModelRoute(
+  model: PiProtocolModelLike | undefined,
+  providerDefault: { baseUrl: string; wireProtocol: ProviderWireProtocol | undefined },
+): ResolvedPiModelRoute | null {
+  const wireProtocol = resolvePiModelWireProtocol(model, providerDefault.wireProtocol);
+  if (!wireProtocol) return null;
+  return {
+    baseUrl: model?.route?.baseUrl ?? providerDefault.baseUrl,
+    wireProtocol,
+  };
 }
 
 function projectedPiCatalogFields(model: ProviderRuntimeModelConfig): object {
