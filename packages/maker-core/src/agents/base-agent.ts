@@ -1343,6 +1343,15 @@ export interface SendOptions {
    */
   onTranscriptUserEntry?: (entryId: string) => void | Promise<void>;
   /**
+   * Acquire a host-owned lease for the provider's local submission boundary.
+   * Providers acquire only after preparation/startup, then release as soon as
+   * the request is queued into their local SDK/process transport.
+   */
+  acquireVendorDispatchLease?: () =>
+    | void
+    | (() => void | Promise<void>)
+    | Promise<() => void | Promise<void>>;
+  /**
    * 当前用户的展示名 (host / renderer 在调 send 时提供)。仅用于 turn-start 时
    * push status event 的文案 — agent 拼成 "<userName> Just Wait ..." 让 UI 个人化;
    * 缺省时 fallback "Just Wait ..."。不参与任何业务逻辑。

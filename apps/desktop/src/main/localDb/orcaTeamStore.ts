@@ -8,6 +8,7 @@ import { createLogger } from '../logger.js';
 import { throwIpcError } from '../utils/ipcValidate.js';
 import { tapWindowBroadcast } from '../device-link/broadcast-tap.js';
 import { notifyAgentIslandSessionPatch } from './agentIslandSessionPatch.js';
+import { orcaTeamTerminalFence } from '../orcaTeamTerminalFence.js';
 
 const log = createLogger('orca-team-store');
 
@@ -32,6 +33,108 @@ export interface OrcaTeamRecord {
   completedAt: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface OrcaDuplicateTeamReconciliation {
+  leadSessionId: string;
+  keptTeamId: string;
+  staleTeamIds: string[];
+  staleWorkerSessionIds: string[];
+}
+
+type OrcaDuplicateTeamReconciliationHandler = (
+  reconciliation: OrcaDuplicateTeamReconciliation,
+) => void | Promise<void>;
+
+let duplicateTeamReconciliationHandler: OrcaDuplicateTeamReconciliationHandler | null = null;
+const reconciledCancelledTeamIdsByClient = new WeakMap<object, Set<string>>();
+const cancelledTeamReconciliationByClient = new WeakMap<
+  object,
+  Map<string, Promise<void>>
+>();
+
+/**
+ * Inject the process-local queue cleanup owned by maker-ipc.  The store emits
+ * lifecycle facts only; it must not import the AgentInputCoordinator back into
+ * localDb and invert the dependency boundary.
+ */
+export function setOrcaDuplicateTeamReconciliationHandler(
+  handler: OrcaDuplicateTeamReconciliationHandler | null,
+): void {
+  duplicateTeamReconciliationHandler = handler;
+}
+
+/**
+ * A committed cancelled team is also the durable retry marker for queue cleanup.
+ * The duplicate read may have crashed or rejected after its terminal write, so a
+ * later read must be able to reconstruct the complete worker-session scope from
+ * SQLite even though only the kept team remains active.
+ */
+async function reconcilePersistedCancelledTeamsForLead(
+  leadSessionId: string,
+  keptTeamId: string,
+): Promise<void> {
+  const handler = duplicateTeamReconciliationHandler;
+  if (!handler) return;
+
+  const client = getDbClient();
+  let inFlightByLead = cancelledTeamReconciliationByClient.get(client);
+  if (!inFlightByLead) {
+    inFlightByLead = new Map();
+    cancelledTeamReconciliationByClient.set(client, inFlightByLead);
+  }
+  const existing = inFlightByLead.get(leadSessionId);
+  if (existing) return existing;
+
+  const run = (async () => {
+    let reconciledTeamIds = reconciledCancelledTeamIdsByClient.get(client);
+    if (!reconciledTeamIds) {
+      reconciledTeamIds = new Set();
+      reconciledCancelledTeamIdsByClient.set(client, reconciledTeamIds);
+    }
+    const cancelledRows = await client.drizzle
+      .select({ id: orcaTeams.id })
+      .from(orcaTeams)
+      .where(
+        and(
+          eq(orcaTeams.leadSessionId, leadSessionId),
+          eq(orcaTeams.status, 'cancelled'),
+        ),
+      )
+      .orderBy(desc(orcaTeams.updatedAt), desc(orcaTeams.createdAt));
+    const staleTeamIds = cancelledRows
+      .map((team) => team.id)
+      .filter((teamId) => !reconciledTeamIds.has(teamId));
+    if (staleTeamIds.length === 0) return;
+
+    const staleWorkerRows = await client.drizzle
+      .select({ sessionId: orcaWorkers.sessionId })
+      .from(orcaWorkers)
+      .where(inArray(orcaWorkers.teamId, staleTeamIds));
+    const staleWorkerSessionIds = [
+      ...new Set(staleWorkerRows.map((worker) => worker.sessionId)),
+    ];
+    await handler({
+      leadSessionId,
+      keptTeamId,
+      staleTeamIds,
+      staleWorkerSessionIds,
+    });
+    for (const teamId of staleTeamIds) reconciledTeamIds.add(teamId);
+    log.warn('reconciled persisted cancelled orca teams', {
+      leadSessionId,
+      keptTeamId,
+      staleTeamIds,
+      staleWorkerSessionIds,
+    });
+  })();
+  const tracked = run.finally(() => {
+    if (inFlightByLead?.get(leadSessionId) === tracked) {
+      inFlightByLead.delete(leadSessionId);
+    }
+  });
+  inFlightByLead.set(leadSessionId, tracked);
+  return tracked;
 }
 
 export interface OrcaWorkerRecord {
@@ -177,21 +280,51 @@ export async function getActiveTeamByLead(
   const latest = rows[0];
   if (!latest) return null;
 
+  // Retry any earlier duplicate cancellation whose process-local cleanup did
+  // not finish. Successful ids are cached per DB client; failures stay absent
+  // from the cache and are reconstructed from SQLite on the next read.
+  await reconcilePersistedCancelledTeamsForLead(leadSessionId, latest.id);
+
   // 罕见: 同一 lead 出现多个 active team(partial unique 约束缺失 / drift 时)。
   // 高频路径(0 或 1 个 team)走上面的纯 async select, 不付 worker 事务开销;
-  // 只有真出现重复时才走原子的 cancelStaleTeams 兜底, 取消除 latest 外的全部。
+  // 只有真出现重复时才走原子的 cancelStaleTeams 兜底, 仅取消本次预读并 fenced
+  // 的 stale IDs。事务不能使用更宽的 `id != latest` 谓词，否则预读后并发插入
+  // 的新 team 会被取消，却没有对应 terminal fence 与 reconciliation scope。
   // (DbClient.drizzle 是 worker-thread 异步代理, 不支持同步 db.transaction —
   //  需要原子性的多语句写必须走命名事务, 见 client/tx/types.ts。)
   if (rows.length > 1) {
-    await getDbClient().tx('orca.cancelStaleTeams', {
-      leadSessionId,
-      keepTeamId: latest.id,
-      now: Date.now(),
-    });
+    const staleTeamIds = rows.slice(1).map((team) => team.id);
+    // Fail before the irreversible terminal write when the durable cleanup
+    // scope cannot even be read. The rows are queried again after commit so a
+    // later retry can reconstruct them; this preflight is an integrity gate,
+    // not a second in-memory source of truth.
+    await db
+      .select({ sessionId: orcaWorkers.sessionId })
+      .from(orcaWorkers)
+      .where(inArray(orcaWorkers.teamId, staleTeamIds));
+    const terminalTransitions = staleTeamIds.map((teamId) =>
+      orcaTeamTerminalFence.begin(teamId),
+    );
+    try {
+      await getDbClient().tx('orca.cancelStaleTeams', {
+        leadSessionId,
+        staleTeamIds,
+        now: Date.now(),
+      });
+    } catch (err) {
+      for (const transition of terminalTransitions) {
+        orcaTeamTerminalFence.rollback(transition);
+      }
+      throw err;
+    }
+    for (const transition of terminalTransitions) {
+      orcaTeamTerminalFence.commit(transition);
+    }
+    await reconcilePersistedCancelledTeamsForLead(leadSessionId, latest.id);
     log.warn('cancelled stale duplicate active orca teams', {
       leadSessionId,
       keptTeamId: latest.id,
-      staleTeamIds: rows.slice(1).map((team) => team.id),
+      staleTeamIds,
     });
   }
 
@@ -234,10 +367,17 @@ export async function markTeamEnded(
 ): Promise<void> {
   const db = getDbClient().drizzle;
   const now = Date.now();
-  await db
-    .update(orcaTeams)
-    .set({ status, completedAt: now, updatedAt: now })
-    .where(eq(orcaTeams.id, teamId));
+  const terminalTransition = orcaTeamTerminalFence.begin(teamId);
+  try {
+    await db
+      .update(orcaTeams)
+      .set({ status, completedAt: now, updatedAt: now })
+      .where(eq(orcaTeams.id, teamId));
+  } catch (err) {
+    orcaTeamTerminalFence.rollback(terminalTransition);
+    throw err;
+  }
+  orcaTeamTerminalFence.commit(terminalTransition);
 }
 
 /**
@@ -527,6 +667,17 @@ export async function setSessionOrcaRole(
   const db = getDbClient().drizzle;
   await db.update(sessions).set({ orcaRole: role }).where(eq(sessions.id, sessionId));
   broadcastSessionPatch(sessionId, { orcaRole: role });
+}
+
+/** Durable lifecycle truth used by Orca queue ingress and crash recovery. */
+export async function isOrcaTeamActive(teamId: string): Promise<boolean> {
+  const db = getDbClient().drizzle;
+  const [row] = await db
+    .select({ id: orcaTeams.id })
+    .from(orcaTeams)
+    .where(and(eq(orcaTeams.id, teamId), eq(orcaTeams.status, 'active')))
+    .limit(1);
+  return Boolean(row);
 }
 
 async function getTeamById(id: string): Promise<OrcaTeamRecord | null> {

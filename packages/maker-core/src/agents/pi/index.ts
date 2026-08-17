@@ -2779,8 +2779,10 @@ export class PiAgent extends BaseAgent {
             ? await readPiUserEntryIds()
             : null;
           rejectIfCancelled(sendOpts, 'send');
+          const releaseVendorDispatchLease =
+            await sendOpts?.acquireVendorDispatchLease?.();
           promptRequestStarted = true;
-          const resp = await proc.request(command, {
+          const pendingRequest = proc.requestWithSubmission(command, {
             timeoutMs: PI_PROMPT_ACCEPTANCE_TIMEOUT_MS,
             // Prompt acceptance may legitimately span multiple compaction
             // retries. Bound each silent interval, not the whole progressing
@@ -2788,6 +2790,18 @@ export class PiAgent extends BaseAgent {
             refreshTimeoutOnEvent: (event) =>
               PI_PROMPT_ACCEPTANCE_PROGRESS_EVENTS.has(event.type),
           });
+          // A submission failure also rejects response. Attach the response
+          // observer before awaiting submitted so release errors or early
+          // exits cannot leave an unhandled rejection behind.
+          void pendingRequest.response.catch(() => undefined);
+          try {
+            await pendingRequest.submitted;
+          } finally {
+            if (typeof releaseVendorDispatchLease === 'function') {
+              await releaseVendorDispatchLease();
+            }
+          }
+          const resp = await pendingRequest.response;
           if (!resp.success) {
             if (resp.command !== command.type) {
               throw new Error('pi prompt rejection response missing matching command');
