@@ -21,6 +21,7 @@ const clearSnapshotRefMock = vi.fn();
 const ignoredFilesMock = vi.fn();
 const changedIncludeFilesMock = vi.fn();
 const storeSetMock = vi.fn();
+const reconcileSafeDirectoriesMock = vi.fn(async () => undefined);
 const storeMap = new Map<string, WorktreeMeta>();
 const liveSessionRows: Array<{
   id: string;
@@ -33,6 +34,15 @@ let liveSessionLookupError: Error | null = null;
 vi.mock('../worktree/gitExec', () => ({
   gitExec: (...args: unknown[]) => gitExecMock(...args),
   GitExecError: class GitExecError extends Error {},
+}));
+
+vi.mock('../worktree/safeDirectory', () => ({
+  beginSafeDirectoryRetention: () => ({
+    addExact: vi.fn(),
+    addSubtree: vi.fn(),
+    release: vi.fn(),
+  }),
+  reconcileSafeDirectories: () => reconcileSafeDirectoriesMock(),
 }));
 
 vi.mock('../worktree/dirty', () => ({
@@ -126,6 +136,7 @@ describe('removeWorktreeForSession', () => {
   it('no store entry → no-op', async () => {
     await manager.removeWorktreeForSession('nope');
     expect(gitExecMock).not.toHaveBeenCalled();
+    expect(reconcileSafeDirectoriesMock).toHaveBeenCalledOnce();
   });
 
   it('reads and recycles a historical auto-* worktree without renaming it', async () => {

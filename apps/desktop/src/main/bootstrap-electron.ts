@@ -392,6 +392,7 @@ import { assertCaptureHealthy } from './device-link/invoke-registry';
 import {
   registerWorktreeIpc,
   WorktreePool,
+  reconcileSafeDirectories,
   reconcileWorktreesForDeletedSessions,
 } from './worktree';
 // shadow savepoint 链的启动期对账(孤儿 refs/cindy/savepoints/* 清理)
@@ -4774,6 +4775,11 @@ const registerIpcHandlers = () => {
     // (崩溃窗口/回收失败)的孤儿,启动期补一次回收。fire-and-forget,不阻塞启动。
     void reconcileWorktreesForDeletedSessions().catch((err) => {
       console.error('[bootstrap-electron] worktree reconcile failed (non-fatal):', err);
+    });
+    // 全局 safe.directory 所有权台账也在启动期声明式对账一次。这里只触发任务，
+    // 不 await：配置文件锁、磁盘或 Git 异常都不能阻塞 Cindy 启动。
+    void reconcileSafeDirectories().catch((err) => {
+      console.error('[bootstrap-electron] safe.directory reconcile failed (non-fatal):', err);
     });
     // 同窗口的 shadow savepoint 对账:owning session 已删除的孤儿保存点链
     // (refs/cindy/savepoints/<sid>)启动期补删。fire-and-forget,不阻塞启动。

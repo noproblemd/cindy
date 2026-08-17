@@ -27,6 +27,7 @@ import {
 import { readAttachedWorktreeBranch } from './attachedBranch';
 import { classifyError, type ClassifyInput } from './errorClassifier';
 import { gitExec, GitExecError } from './gitExec';
+import { beginSafeDirectoryRetention, reconcileSafeDirectories } from './safeDirectory';
 import { applyWorktreeIncludeFile, listChangedWorktreeIncludeFiles } from './includePatternsEngine';
 import { hasKeepSentinel, isManagedWorktreePath } from './safety';
 import {
@@ -659,8 +660,10 @@ export async function copyClaudeSiviDirs(
  *   6. configureHooksPath
  *   7. copyClaudeSiviDirs(跳过 .claude/worktrees 这类历史工作区状态)
  *   8. applyWorktreeIncludeFile
- *   9. git config --global --add safe.directory <path>
- *  10. worktreeStore.set(sessionId, meta) → 同步写 sessions.worktree_path
+ *   9. worktreeStore.set(sessionId, meta) → 同步写 sessions.worktree_path
+ *
+ * safe.directory 不再在成功路径无条件写入；只有任一步 Git 命令真实报告 dubious
+ * ownership 时，gitExec 才通过所有权台账按需添加。
  */
 export async function createWorktree(req: CreateWorktreeReq): Promise<CreateWorktreeResp> {
   const create = () => withCreateWorktreeQueue(req.baseRepo, () => createWorktreeInner(req));
@@ -671,6 +674,9 @@ export async function createWorktree(req: CreateWorktreeReq): Promise<CreateWork
 
 async function createWorktreeInner(req: CreateWorktreeReq): Promise<CreateWorktreeResp> {
   const snap: CreatedSnapshot = {};
+  const safeDirectoryRetention = beginSafeDirectoryRetention({ exactPaths: [req.baseRepo] });
+  let safeDirectoryMayHaveChanged = false;
+  let metadataPersisted = false;
   const totalStartedAt = Date.now();
   try {
     // 0. 防御性校验显式 worktree name(IPC 不可信, 调试 / 未来扩展 / 误用
@@ -708,6 +714,7 @@ async function createWorktreeInner(req: CreateWorktreeReq): Promise<CreateWorktr
     }
 
     // 1. detect
+    safeDirectoryMayHaveChanged = true;
     const cwdInfo = await timed('detect cwd', () => detectCwd(req.baseRepo));
     if (!cwdInfo.gitInstalled) {
       return {
@@ -728,6 +735,7 @@ async function createWorktreeInner(req: CreateWorktreeReq): Promise<CreateWorktr
       };
     }
     const baseRepo = cwdInfo.repoRoot ?? path.resolve(req.baseRepo);
+    safeDirectoryRetention.addExact(baseRepo);
 
     // 2. branches — sourceBranch 既可以是本地分支(常规 schedule),也可以是
     //    任意 commit-ish。
@@ -773,6 +781,7 @@ async function createWorktreeInner(req: CreateWorktreeReq): Promise<CreateWorktr
       worktreePath = path.join(baseRepo, MANAGED_WORKTREE_DIR_NAME, name);
       attempts += 1;
     }
+    safeDirectoryRetention.addSubtree(worktreePath);
 
     // 4. mkdirp parent
     const parentDir = path.dirname(worktreePath);
@@ -856,20 +865,7 @@ async function createWorktreeInner(req: CreateWorktreeReq): Promise<CreateWorktr
       );
     }
 
-    // 9. safe.directory
-    try {
-      await timed('add safe.directory', () =>
-        gitExec(['config', '--global', '--add', 'safe.directory', worktreePath]),
-      );
-    } catch (err) {
-      // 非致命 — 仅日志
-      log.warn(
-        `[worktree] add safe.directory failed:`,
-        err instanceof Error ? err.message : String(err),
-      );
-    }
-
-    // 10. store + DB
+    // 9. store + DB
     const meta: WorktreeMeta = {
       sessionId: req.sessionId,
       name,
@@ -882,6 +878,7 @@ async function createWorktreeInner(req: CreateWorktreeReq): Promise<CreateWorktr
       ephemeral: req.ephemeral ?? false,
     };
     await timed('persist metadata', () => store.set(req.sessionId, meta));
+    metadataPersisted = true;
 
     log.info(`[worktree:create] total completed in ${Date.now() - totalStartedAt}ms`);
     return { ok: true, meta };
@@ -893,6 +890,18 @@ async function createWorktreeInner(req: CreateWorktreeReq): Promise<CreateWorktr
       err instanceof Error ? err.message : String(err),
     );
     return { ok: false, error: classifyError(classifyAny(err)) };
+  } finally {
+    safeDirectoryRetention.release();
+    // 创建失败时可能已为 baseRepo/worktree 处理过 dubious ownership。释放创建中
+    // 声明后立即按 A/B/C 对账；成功时持久化 meta 已经接管 C，无需延长成功路径。
+    if (safeDirectoryMayHaveChanged && !metadataPersisted) {
+      await reconcileSafeDirectories().catch((error) => {
+        log.warn(
+          '[worktree] safe.directory reconcile after failed create was non-fatal:',
+          error instanceof Error ? error.message : String(error),
+        );
+      });
+    }
   }
 }
 
@@ -964,6 +973,12 @@ export async function removeWorktreeForSession(
     if (removeWorktreeQueues.get(sessionId) === run) {
       removeWorktreeQueues.delete(sessionId);
     }
+    await reconcileSafeDirectories().catch((error) => {
+      log.warn(
+        '[worktree] safe.directory reconcile after cleanup was non-fatal:',
+        error instanceof Error ? error.message : String(error),
+      );
+    });
   }
 }
 

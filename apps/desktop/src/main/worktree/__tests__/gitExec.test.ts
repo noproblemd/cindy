@@ -7,6 +7,7 @@
  */
 
 import { EventEmitter } from 'node:events';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 type ExecCb = (err: Error | null, stdout: string, stderr: string) => void;
@@ -14,10 +15,14 @@ type ExecCb = (err: Error | null, stdout: string, stderr: string) => void;
 const mocks = vi.hoisted(() => ({
   execFile: vi.fn(),
   killProcessTree: vi.fn(),
+  ensureSafeDirectory: vi.fn(),
 }));
 
 vi.mock('node:child_process', () => ({ execFile: mocks.execFile }));
 vi.mock('../../scheduler-host/proc-util', () => ({ killProcessTree: mocks.killProcessTree }));
+vi.mock('../safeDirectory', () => ({
+  ensureSafeDirectory: (...args: unknown[]) => mocks.ensureSafeDirectory(...args),
+}));
 
 import { gitExec, GitExecError } from '../gitExec';
 
@@ -98,6 +103,23 @@ function installExecFileMock(): FakeGit {
   return state;
 }
 
+function installQueuedGitMock() {
+  const callbacks: ExecCb[] = [];
+  const argsSeen: string[][] = [];
+  mocks.execFile.mockImplementation((file: string, args: string[], _opts: unknown, cb?: ExecCb) => {
+    if (file !== 'git') throw new Error(`unexpected execFile: ${file}`);
+    argsSeen.push(args);
+    callbacks.push(cb!);
+    const child = new EventEmitter() as FakeChild;
+    child.pid = 4_000 + callbacks.length;
+    child.kill = vi.fn();
+    child.exitCode = null;
+    child.signalCode = null;
+    return child;
+  });
+  return { callbacks, argsSeen };
+}
+
 /**
  * 模拟 POSIX 进程组:kill(-pid, 0) 探测按 group.alive 应答(空组抛 ESRCH),
  * 其余信号记录后吞掉。返回可变的 group 状态与信号记录。
@@ -146,6 +168,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   mocks.execFile.mockReset();
   mocks.killProcessTree.mockReset();
+  mocks.ensureSafeDirectory.mockReset().mockResolvedValue(undefined);
 });
 
 afterEach(() => {
@@ -539,5 +562,65 @@ describe('gitExec timeoutMs', () => {
     state.gitCb!(null, 'ok', '');
     await expect(p).resolves.toEqual({ stdout: 'ok', stderr: '' });
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('真实 dubious-ownership 才登记精确路径，并在成功后只重试原命令一次', async () => {
+    const { callbacks, argsSeen } = installQueuedGitMock();
+    const repositoryPath = path.join('/repo', "worktree with 'quote'");
+    const p = gitExec(['status', '--short'], repositoryPath, {
+      extraEnv: { LC_ALL: 'C' },
+    });
+    const firstFailure = Object.assign(new Error('git failed'), { code: 128 });
+
+    callbacks[0](
+      firstFailure,
+      '',
+      `fatal: detected dubious ownership in repository at '${repositoryPath}'\n`,
+    );
+    await flushMicrotasks();
+
+    expect(mocks.ensureSafeDirectory).toHaveBeenCalledWith(repositoryPath, { LC_ALL: 'C' });
+    expect(argsSeen).toEqual([
+      ['status', '--short'],
+      ['status', '--short'],
+    ]);
+
+    callbacks[1](null, 'clean\n', '');
+    await expect(p).resolves.toEqual({ stdout: 'clean\n', stderr: '' });
+  });
+
+  it('无法从标准错误中证明绝对路径时不回退使用 cwd', async () => {
+    const { callbacks, argsSeen } = installQueuedGitMock();
+    const p = gitExec(['status'], '/repo');
+    const firstFailure = Object.assign(new Error('git failed'), { code: 128 });
+
+    callbacks[0](firstFailure, '', 'fatal: detected dubious ownership\n');
+
+    await expect(p).rejects.toMatchObject({
+      name: 'GitExecError',
+      stderr: 'fatal: detected dubious ownership\n',
+    });
+    expect(mocks.ensureSafeDirectory).not.toHaveBeenCalled();
+    expect(argsSeen).toEqual([['status']]);
+  });
+
+  it('台账或配置写入失败时保留第一次 Git 错误', async () => {
+    const { callbacks } = installQueuedGitMock();
+    const repositoryPath = path.join('/repo', 'worktree');
+    const p = gitExec(['status'], repositoryPath);
+    const firstFailure = Object.assign(new Error('git failed'), { code: 128 });
+    mocks.ensureSafeDirectory.mockRejectedValueOnce(new Error('ledger unavailable'));
+
+    callbacks[0](
+      firstFailure,
+      '',
+      `fatal: detected dubious ownership in repository at '${repositoryPath}'\n`,
+    );
+
+    await expect(p).rejects.toMatchObject({
+      name: 'GitExecError',
+      stderr: expect.stringContaining('dubious ownership'),
+    });
+    expect(callbacks).toHaveLength(1);
   });
 });
