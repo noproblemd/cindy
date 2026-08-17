@@ -75,6 +75,8 @@ export interface IOSSimulatorPublicRouteStatus {
   instanceId: string;
   generation: number;
   updatedAt: string;
+  /** Optional for compatibility with older Host builds; missing fails closed. */
+  nativeRecoveryAvailable?: boolean;
   stream: {
     adapter: IOSSimulatorPublicRouteAdapter;
     encoding: 'h264' | 'jpeg' | null;
@@ -181,6 +183,11 @@ export interface IOSSimulatorViewerVisibilityRequest extends IOSSimulatorViewerR
   preferredEncoding?: 'jpeg' | 'h264';
   /** Renderer decoder failed after a native stream was selected. */
   fallbackReason?: 'native-decoder-fallback';
+}
+
+export interface IOSSimulatorRetryNativeRouteRequest extends IOSSimulatorViewerRouteRequest {
+  /** Exact viewer effect lifetime that is allowed to re-arm Native acceleration. */
+  viewerToken: string;
 }
 
 export type IOSSimulatorNativeH264StreamProfileRequest = Pick<
