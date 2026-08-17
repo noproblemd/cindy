@@ -6114,7 +6114,8 @@
       "outputFile": "輸出：{{path}}"
     },
     "planPill": {
-      "step": "第 {{current}} / {{total}} 步"
+      "step": "第 {{current}} / {{total}} 步",
+      "dismiss": "關閉計劃"
     },
     "forkOrigin": {
       "label": "基於原任務建立"
