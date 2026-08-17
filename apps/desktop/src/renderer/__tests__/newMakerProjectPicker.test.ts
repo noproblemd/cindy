@@ -469,12 +469,24 @@ describe('Shared create project picker', () => {
       /opt\.vendor === value \|\| !hiddenVendors\.includes\(opt\.vendor\)/,
     );
 
-    // 路由:以被控端(deviceId)为准计算 hidden;两处开关都传;选中值被隐藏时 coerce 到首个可用。
+    // 路由:以被控端(deviceId)为准计算 hidden;选中值被隐藏时 coerce 到首个可用。
     expect(newMakerDraftRouteSource).toMatch(
       /useAvailableAgents\(\s*effectiveDeviceLinkDeviceId,?\s*\)/,
     );
-    expect(newMakerDraftRouteSource).toContain('hiddenVendors={hiddenSwitcherVendors}');
     expect(newMakerDraftRouteSource).toMatch(/hiddenSwitcherVendors\.includes\(draft\.vendor\)/);
+
+    // 2026-08-12 统一模型选择器(M5):新会话工具条上的引擎下拉常态已撤除(只在
+    // device-link 老被控端的降级分支里保留),上面那条 hiddenVendors 断言因此不再是
+    // 常态路径的门禁。**门禁没放松,只是换了承载物**:ChatInput 按同一个 runtime 注册
+    // 结果算出 unifiedAgents 交给联合列表,未注册的引擎连行都不出现。
+    expect(newMakerDraftRouteSource).toContain('hiddenVendors={hiddenSwitcherVendors}');
+    expect(chatInputSource).toMatch(/useAvailableAgents\(deviceLinkDeviceId\)/);
+    expect(chatInputSource).toContain('unifiedAgents={effectiveUnifiedAgents}');
+    // fail-open:注册结果没回来之前不隐藏任何引擎;当前引擎恒在列。
+    expect(chatInputSource).toContain('if (!runtimeAgentsLoaded) return undefined;');
+    expect(chatInputSource).toContain(
+      'kind === agentKind || runtimeAvailableVendors.has(agentKindToVendor(kind)),',
+    );
   });
 
   it('does not hide SSH targets for Pi (Pi SSH remote runtime landed)', () => {
@@ -1533,7 +1545,10 @@ describe('Shared create project picker', () => {
       newMakerDraftRouteSource.indexOf('const handleModelDidChange = useCallback('),
       newMakerDraftRouteSource.indexOf('// ─── 用户改 workingDir'),
     );
-    expect((runtimeHandlers.match(/dlRuntimeTouchedRef\.current = true;/g) ?? []).length).toBe(5);
+    // 5 → 6:统一模型选择器(M5)新增 handleUnifiedDraftSelect —— 它同样是一次
+    // 控制端对远程运行配置的显式编辑,漏打这个标记的话下一次 capabilities 刷新
+    // 会把用户刚选的模型重种回被控端默认。
+    expect((runtimeHandlers.match(/dlRuntimeTouchedRef\.current = true;/g) ?? []).length).toBe(6);
   });
 
   // #807 review 第二十七轮:设备菜单行原来只有 hover / disabled 两态,且 outline-none 去掉了浏览器
@@ -1581,5 +1596,40 @@ describe('Shared create project picker', () => {
       'open && !isProjectPicker ? getRecentFolders() : []',
     );
     expect(worktreeChipsSource).toContain("if (source !== 'project') addRecentFolder(path)");
+  });
+});
+
+/**
+ * 统一模型选择器合并行之后的 **草稿层 id 口径锁**。
+ *
+ * 数据层把同一模型的多引擎条目合并成一行:行 id 是**归一化 id**,每个引擎真正能发出去的是
+ * 各自的 **wireModelId**。草稿层落盘的每一格(lastByVendor.model → createSession)都必须是
+ * wire id;归一化 id 一旦漏进来,首条请求就路由到一个目标引擎目录里不存在的模型。
+ */
+describe('New Maker 草稿的 wire model id 口径', () => {
+  it('统一面板选中直接把 wire id 写进 vendor 槽,不做任何 id 加工', () => {
+    const handlerStart = newMakerDraftRouteSource.indexOf(
+      'const handleUnifiedDraftSelect = useCallback(',
+    );
+    expect(handlerStart).toBeGreaterThan(-1);
+    const handler = newMakerDraftRouteSource.slice(
+      handlerStart,
+      newMakerDraftRouteSource.indexOf('// ─── 用户改 workingDir', handlerStart),
+    );
+    // 本地草稿落 lastByVendor(→ createSession)、device-link 草稿落 dlSel —— 两条都用
+    // selection.modelId(wire id),一处都不能换成行 id。
+    expect((handler.match(/model: selection\.modelId,/g) ?? []).length).toBe(2);
+    // 归一化行 id 不进草稿层,连字段都不该出现在写入实参里。
+    expect(handler).not.toContain('rowModelId');
+  });
+
+  it('收藏锚点按 wire id 判失效,不拿收藏条目的归一化 id 去比', () => {
+    // 收藏条目按**归一化行 id** 存(那是行的稳定身份),草稿里放的是 wire id ——
+    // 直接比 favorite.modelId 与 draftInitialModel,像 chatgpt/gpt-5.6-luna 这类两者本就
+    // 不相等的模型会每次都判成失配,刚点上的收藏立刻掉勾。
+    expect(newMakerDraftRouteSource).toContain('selectedFavoriteAnchor.wireModelId !== draftInitialModel');
+    expect(newMakerDraftRouteSource).not.toContain('favorite.modelId !== draftInitialModel');
+    // 快照在选中那一刻记下本次写进草稿的 wire id。
+    expect(newMakerDraftRouteSource).toContain('wireModelId: selection.modelId,');
   });
 });
