@@ -65,6 +65,10 @@ import {
   RECOVERY_CHECKPOINT_MARKER,
   type RecoveryContextSnapshot,
 } from './recoveryCoordinator.js';
+import {
+  isStalePiSkillInvocationError,
+  stalePiSkillInvocationError,
+} from './piSkillInvocationValidation.js';
 
 const log = createLogger('maker-input-coordinator');
 const SESSION_RUNNING_RETRY_DELAY_MS = 250;
@@ -218,7 +222,7 @@ export interface AgentInputSendOpts {
      */
     origin?: AgentInputQueuedMessage['origin'];
     shouldBroadcast?: () => boolean;
-    onPersisting?: () => void;
+    onPersisting?: () => void | Promise<void>;
     onPersisted?: () => void | Promise<void>;
     onPersistFailed?: () => void;
   };
@@ -255,6 +259,7 @@ export interface AgentInputCoordinatorDeps {
     sessionId: string,
     message: AgentInputMakerMessage,
     sendOpts: AgentInputSendOpts,
+    item: AgentInputQueuedMessage,
   ) => Promise<void>;
   abortSession: (sessionId: string) => Promise<void>;
   isTurnRunning: (sessionId: string) => boolean;
@@ -272,6 +277,11 @@ export interface AgentInputCoordinatorDeps {
   hasPendingInteraction: (sessionId: string) => boolean;
   getAgentKind: (sessionId: string) => AgentInputCreateOpts['agentKind'] | null;
   getSdkSessionId: (sessionId: string) => Promise<string | undefined>;
+  /** Final host check against the exact live Pi runtime; false blocks dispatch. */
+  validateAgentSkillInvocation?: (
+    sessionId: string,
+    item: AgentInputQueuedMessage,
+  ) => boolean | Promise<boolean>;
   /** Read a bounded, durable progress snapshot before a retry is re-enqueued. */
   getRecoveryContextSnapshot?: (
     sessionId: string,
@@ -285,6 +295,11 @@ export interface AgentInputCoordinatorDeps {
   createUserMessage?: typeof createDbMessage;
   /** Hide a user row that was written after `/clear` won the persistence race. */
   rewindPersistedUserMessageAfterClear?: (sessionId: string, clientId: string) => Promise<void>;
+  /** Hide a persisted Pi Skill row whose final runtime proof failed before vendor dispatch. */
+  rewindPersistedUndispatchedUserMessage?: (
+    sessionId: string,
+    clientId: string,
+  ) => Promise<boolean>;
   /**
    * interrupted-turn-resume:判断某条已派发 user 消息之后 agent 是否已产出内容
    * (assistant / tool_use / thinking 持久化行)。retryLastError 用它决定语义:
@@ -869,6 +884,21 @@ export class AgentInputCoordinator {
   private readonly autoResumeDispatchAttempts = new Map<string, number>();
 
   constructor(private readonly deps: AgentInputCoordinatorDeps) {}
+
+  private async assertAgentSkillInvocationCurrent(
+    sessionId: string,
+    item: AgentInputQueuedMessage,
+  ): Promise<void> {
+    if (!item.agentSkillInvocation) return;
+    try {
+      if (await this.deps.validateAgentSkillInvocation?.(sessionId, item) !== true) {
+        throw stalePiSkillInvocationError();
+      }
+    } catch (error) {
+      if (isStalePiSkillInvocationError(error)) throw error;
+      throw stalePiSkillInvocationError();
+    }
+  }
 
   /**
    * 媒体回收器活引用取证(recycler.ts 的内存队列暂存区):序列化所有会话在
@@ -1787,15 +1817,21 @@ export class AgentInputCoordinator {
         item.persistedContent,
         referenceContexts,
       );
-      await this.deps.steerToAgent(sessionId, buildMakerUserMessage(item, referenceContexts), {
-        messageUuid,
-        userName: item.userName,
-        signal: AbortSignal.any([inputBoundarySignal, steerAbort.signal]),
-        expectedClearBoundaryMs: steerClearBoundaryMs,
-        expectedInputGeneration: steerGeneration,
-        // 同 drain:steer 投递也在入队时的 async context 之外。
-        ...(item.fromMobileClient ? { fromMobileClient: true } : {}),
-      });
+      await this.assertAgentSkillInvocationCurrent(sessionId, item);
+      await this.deps.steerToAgent(
+        sessionId,
+        buildMakerUserMessage(item, referenceContexts),
+        {
+          messageUuid,
+          userName: item.userName,
+          signal: AbortSignal.any([inputBoundarySignal, steerAbort.signal]),
+          expectedClearBoundaryMs: steerClearBoundaryMs,
+          expectedInputGeneration: steerGeneration,
+          // 同 drain:steer 投递也在入队时的 async context 之外。
+          ...(item.fromMobileClient ? { fromMobileClient: true } : {}),
+        },
+        item,
+      );
     } catch (err) {
       this.clearSteerAbortController(sessionId, item.clientId);
       const latest = this.getState(sessionId);
@@ -1852,7 +1888,7 @@ export class AgentInputCoordinator {
         // 恢复到队首并留下 typed recovery；用户切换到视觉模型后可原样重试。与 ack
         // 超时不同，这里不暂停队列，因为不存在重复投递风险。marker 已被 Stop/clear
         // 清掉时不会进本分支，因此不会把显式丢弃的消息复活。
-        if (isPiImageInputUnsupportedError(err)) {
+        if (isPiImageInputUnsupportedError(err) || isStalePiSkillInvocationError(err)) {
           this.movePreparedItemToQueueFront(latest, item, true);
           this.movePendingCompactWaitClientIdToFront(latest, item.clientId);
           latest.recovery = { kind: 'queue-head', clientId: item.clientId };
@@ -2975,6 +3011,21 @@ export class AgentInputCoordinator {
     }
   }
 
+  /**
+   * Persist the current recovery shape before retiring its only durable user
+   * row. Unlike the normal fire-and-forget snapshot path, this boundary must
+   * complete so a crash cannot lose both copies of the user's input.
+   */
+  private async persistQueueSnapshotBoundary(sessionId: string): Promise<void> {
+    const persist = this.deps.persistQueueSnapshot;
+    const state = this.states.get(sessionId);
+    if (!persist || !state) throw new Error('durable queue snapshot is unavailable');
+    const items = this.computeQueueSnapshotItems(state);
+    const json = JSON.stringify(items);
+    await persist(sessionId, items);
+    this.lastQueueSnapshotJson.set(sessionId, json);
+  }
+
   private toProjection(sessionId: string, state: SessionInputState): AgentInputProjection {
     const pendingQueue = state.pendingQueue.map((item) => this.toProjectedItem(item));
     const recovery: AgentInputRecovery =
@@ -3162,8 +3213,8 @@ export class AgentInputCoordinator {
       await this.dispatchCompact(sessionId, compact, reason);
       return;
     }
-    const head = this.getDrainableHead(sessionId, state);
-    if (!head) {
+    const drainableHead = this.getDrainableHead(sessionId, state);
+    if (!drainableHead) {
       // #2506 结果级诊断:排队输入被 gate 挡住时留痕(此前零日志,gate-clear
       // 到成功 drain 之间的静默滞留无从定位)。只记 id / 布尔 / 枚举,不记正文;
       // 空队列的例行 drain 不记,避免每次 turn-done 都产生噪音。
@@ -3193,6 +3244,7 @@ export class AgentInputCoordinator {
       this.scheduleExternalTurnRetryIfNeeded(sessionId, state, `drain-blocked:${reason}`);
       return;
     }
+    let head: AgentInputQueuedMessage = drainableHead;
     state.pendingQueue = state.pendingQueue.slice(1);
     this.removePendingCompactWaitClientId(state, head.clientId);
     if (!state.stickyError) {
@@ -3308,7 +3360,8 @@ export class AgentInputCoordinator {
             ...(head.recoveryCheckpoint ? { recoveryCheckpoint: head.recoveryCheckpoint } : {}),
             ...(head.origin ? { origin: head.origin } : {}),
             shouldBroadcast: () => this.isTurnGenerationCurrent(sessionId, active),
-            onPersisting: () => {
+            onPersisting: async () => {
+              await this.assertAgentSkillInvocationCurrent(sessionId, head);
               this.notifyUserMessagePersisting(sessionId, head);
               if (this.isTurnGenerationCurrent(sessionId, active)) {
                 active.persisting = true;
@@ -3344,6 +3397,64 @@ export class AgentInputCoordinator {
                 throw new Error(
                   '[SEND_CANCELLED_BEFORE_DISPATCH] User turn was cancelled before vendor dispatch',
                 );
+              }
+              // Host hooks above may await long-running work. Rebind to the
+              // exact current Pi runtime immediately before the transaction
+              // returns to its synchronous vendor-dispatch fence.
+              try {
+                await this.assertAgentSkillInvocationCurrent(sessionId, head);
+              } catch (error) {
+                if (!isStalePiSkillInvocationError(error)) throw error;
+                const persistedHead = head;
+                const rewind = this.deps.rewindPersistedUndispatchedUserMessage;
+                if (!rewind) throw error;
+                const retryClientId = crypto.randomUUID();
+                head = {
+                  ...persistedHead,
+                  clientId: retryClientId,
+                  // If the process exits after the fresh snapshot commits but
+                  // before the old row is rewound, a later successful retry
+                  // still hides that never-dispatched durable row.
+                  supersedesUserClientId: persistedHead.clientId,
+                  chatMessage: {
+                    ...persistedHead.chatMessage,
+                    clientId: retryClientId,
+                    createdAt: new Date().toISOString(),
+                  },
+                };
+                active.item = head;
+                active.persisted = false;
+                active.persisting = false;
+                try {
+                  await this.persistQueueSnapshotBoundary(sessionId);
+                } catch (snapshotError) {
+                  head = persistedHead;
+                  active.item = persistedHead;
+                  active.persisted = true;
+                  log.warn('persist stale Pi Skill recovery before rewind failed', {
+                    sessionId,
+                    clientId: persistedHead.clientId,
+                    error: errorMessage(snapshotError),
+                  });
+                  throw error;
+                }
+                if (!this.isActiveTurnCurrent(sessionId, active)) throw error;
+                try {
+                  if (await rewind(sessionId, persistedHead.clientId) !== true) {
+                    throw new Error('persisted user row was not rewound');
+                  }
+                } catch (rewindError) {
+                  // The fresh queue identity is already crash-durable and is
+                  // linked to supersede this row after a successful retry.
+                  log.warn('rewind stale Pi Skill user row before dispatch deferred', {
+                    sessionId,
+                    clientId: persistedHead.clientId,
+                    error: errorMessage(rewindError),
+                  });
+                }
+                if (!this.isActiveTurnCurrent(sessionId, active)) throw error;
+                this.notifyUndispatchedUserTurn(sessionId, persistedHead, 'failed');
+                throw error;
               }
               active.dispatchLifecycle = 'sending';
             },

@@ -6,6 +6,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -20,7 +21,14 @@ import {
 import type { SessionMeta, SessionStorage } from './interfaces/session-storage.js';
 import type { AgentKind, PermissionMode } from './types/common.js';
 import type { AgentEvent } from './types/events.js';
-import { fingerprintPiProjectSkillEntrypoint } from './agents/pi/project-resource-assembly.js';
+import {
+  fingerprintPiProjectSkillEntrypoint,
+  PI_PROJECT_SKILL_SNAPSHOT_DEADLINE_MS,
+} from './agents/pi/project-resource-assembly.js';
+
+const nativePathComparisonIdentity = process.platform === 'win32'
+  ? { platform: 'win32' as const, windowsCaseComparison: 'ordinal-insensitive' as const }
+  : { platform: 'posix' as const };
 
 /** A generator that never completes — simulates a live session handle. */
 async function* neverEndingIterator(): AsyncGenerator<AgentEvent> {
@@ -1239,6 +1247,54 @@ describe('Maker session capabilities', () => {
 });
 
 describe('Maker Pi runtime skill status', () => {
+  it('fails closed when runtime path canonicalization exceeds its deadline', async () => {
+    const workingDir = '/hung/repo';
+    const agent = createAgent(async () => createHandle({ id: 'pi-timeout', agentKind: 'pi' }), 'pi');
+    agent.listAgentSkills = vi.fn(async () => ({
+      skills: [{
+        kind: 'agent-skill' as const,
+        name: 'demo',
+        source: 'skill' as const,
+        scope: 'repo' as const,
+        path: `${workingDir}/.pi/skills/demo`,
+        runtimeStatus: 'discovered' as const,
+      }],
+    }));
+    const maker = new Maker({
+      agents: { pi: agent },
+      storage: createStorage(),
+      logger: createLogger(),
+    });
+    await maker.createSession({
+      id: 'runtime-path-timeout',
+      agentKind: 'pi',
+      workingDir,
+      model: 'm',
+    });
+    const realpath = vi.spyOn(fsPromises, 'realpath').mockImplementation(async (candidate) => {
+      if (String(candidate) === workingDir) return await new Promise<string>(() => {});
+      return String(candidate);
+    });
+
+    vi.useFakeTimers();
+    try {
+      const pending = maker.listAgentSkills('pi', {
+        sessionId: 'runtime-path-timeout',
+        workingDir,
+      });
+      await vi.advanceTimersByTimeAsync(PI_PROJECT_SKILL_SNAPSHOT_DEADLINE_MS);
+
+      await expect(pending).resolves.toMatchObject({
+        skills: [{ name: 'demo', runtimeStatus: 'discovered' }],
+        errors: [{ message: 'Pi skill catalog validation deadline expired' }],
+      });
+      expect(realpath).toHaveBeenCalledWith(workingDir);
+    } finally {
+      vi.useRealTimers();
+      realpath.mockRestore();
+    }
+  });
+
   it('fails partial project mappings closed without leaking them across live sessions', async () => {
     const agent = createAgent(async (opts) => {
       const handle = createHandle({ id: `pi-${opts.sessionId}`, agentKind: 'pi' });
@@ -1392,11 +1448,16 @@ describe('Maker Pi runtime skill status', () => {
     try {
       writeSkill(sourcePath, '# approved\n', 'approved asset\n');
       writeSkill(runtimePath, '# approved\n', 'approved asset\n');
-      const snapshotFingerprint = await fingerprintPiProjectSkillEntrypoint(runtimePath, runtimePath);
-      const sourceFingerprint = await fingerprintPiProjectSkillEntrypoint(sourcePath, repoRoot);
+      const snapshotFingerprint = await fingerprintPiProjectSkillEntrypoint(runtimePath, runtimePath, {
+        pathComparisonIdentity: nativePathComparisonIdentity,
+      });
+      const sourceFingerprint = await fingerprintPiProjectSkillEntrypoint(sourcePath, repoRoot, {
+        pathComparisonIdentity: nativePathComparisonIdentity,
+      });
       expect(snapshotFingerprint?.contentDigest).toMatch(/^[a-f0-9]{64}$/);
       expect(sourceFingerprint?.sourceStateDigest).toMatch(/^[a-f0-9]{64}$/);
 
+      let runtimePathComparisonIdentity: unknown = nativePathComparisonIdentity;
       const agent = createAgent(async (opts) => {
         const handle = createHandle({ id: `pi-${opts.sessionId}`, agentKind: 'pi' });
         handle.getRuntimeCapabilities = () => ({
@@ -1418,6 +1479,7 @@ describe('Maker Pi runtime skill status', () => {
               snapshotDigest: snapshotFingerprint!.contentDigest,
               sourceFingerprint: sourceFingerprint!.sourceStateDigest,
               canonicalRepoRoot: repoRoot,
+              pathComparisonIdentity: runtimePathComparisonIdentity as never,
             }],
           },
           commands: [{
@@ -1461,6 +1523,26 @@ describe('Maker Pi runtime skill status', () => {
       });
       expect(initial.skills[0]).toMatchObject({ runtimeStatus: 'loaded' });
 
+      runtimePathComparisonIdentity = undefined;
+      const missingIdentity = await maker.listAgentSkills('pi', {
+        workingDir: repoRoot,
+        sessionId: 'source-snapshot',
+      });
+      expect(missingIdentity.skills[0]).toMatchObject({ runtimeStatus: 'discovered' });
+      expect(missingIdentity.errors).toContainEqual(expect.objectContaining({ path: sourcePath }));
+
+      runtimePathComparisonIdentity = {
+        platform: 'win32',
+        windowsCaseComparison: 'unavailable',
+      };
+      const invalidIdentity = await maker.listAgentSkills('pi', {
+        workingDir: repoRoot,
+        sessionId: 'source-snapshot',
+      });
+      expect(invalidIdentity.skills[0]).toMatchObject({ runtimeStatus: 'discovered' });
+      expect(invalidIdentity.errors).toContainEqual(expect.objectContaining({ path: sourcePath }));
+      runtimePathComparisonIdentity = nativePathComparisonIdentity;
+
       writeFileSync(path.join(sourcePath, 'assets', 'fixture.txt'), 'changed! asset\n');
       const changedAsset = await maker.listAgentSkills('pi', {
         workingDir: repoRoot,
@@ -1489,6 +1571,97 @@ describe('Maker Pi runtime skill status', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('keeps an admitted project skill loaded beyond the old palette entry budget', async () => {
+    const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), 'maker-pi-large-skill-')));
+    const repoRoot = path.join(root, 'repo');
+    const sourcePath = path.join(repoRoot, '.pi', 'skills', 'large');
+    const runtimePath = path.join(root, 'runtime', 'skills', 'large');
+    try {
+      mkdirSync(path.join(sourcePath, 'assets'), { recursive: true });
+      writeFileSync(path.join(sourcePath, 'SKILL.md'), '# large admitted skill\n');
+      // 1,050 assets plus the root, assets directory, and SKILL.md exceed the
+      // old 2,048 shared budget once the stable fingerprint walks twice, while
+      // remaining far below the 10,000-entry launch admission ceiling.
+      for (let index = 0; index < 1_050; index += 1) {
+        writeFileSync(path.join(sourcePath, 'assets', `${index}.txt`), '');
+      }
+      const sourceFingerprint = await fingerprintPiProjectSkillEntrypoint(sourcePath, repoRoot, {
+        pathComparisonIdentity: nativePathComparisonIdentity,
+      });
+      expect(sourceFingerprint).not.toBeNull();
+
+      const agent = createAgent(async (opts) => {
+        const handle = createHandle({ id: `pi-${opts.sessionId}`, agentKind: 'pi' });
+        handle.getRuntimeCapabilities = () => ({
+          sessionId: opts.sessionId,
+          capturedAt: '2026-08-12T00:00:00.000Z',
+          generation: 1,
+          status: 'loaded',
+          source: 'pi:get_commands',
+          projectResources: {
+            status: 'approved',
+            reason: 'runtime-skills-confirmed',
+            approvalRevision: 'rev-large-skill',
+            requestedSkillCount: 1,
+            loadedSkillCount: 1,
+            loadedSkills: [{
+              sourcePath,
+              runtimePath,
+              commandName: 'skill:large',
+              snapshotDigest: sourceFingerprint!.contentDigest,
+              sourceFingerprint: sourceFingerprint!.sourceStateDigest,
+              canonicalRepoRoot: repoRoot,
+              pathComparisonIdentity: nativePathComparisonIdentity,
+            }],
+          },
+          commands: [{
+            name: 'skill:large',
+            source: 'skill',
+            sourceInfo: {
+              source: 'local',
+              scope: 'temporary',
+              baseDir: runtimePath,
+              path: path.join(runtimePath, 'SKILL.md'),
+            },
+          }],
+        });
+        return handle;
+      }, 'pi');
+      agent.listAgentSkills = vi.fn(async () => ({
+        skills: [{
+          kind: 'agent-skill' as const,
+          name: 'large',
+          source: 'skill' as const,
+          scope: 'repo' as const,
+          path: sourcePath,
+          runtimeStatus: 'discovered' as const,
+        }],
+      }));
+      const maker = new Maker({
+        agents: { pi: agent },
+        storage: createStorage(),
+        logger: createLogger(),
+      });
+      await maker.createSession({
+        id: 'large-skill',
+        agentKind: 'pi',
+        workingDir: repoRoot,
+        model: 'm',
+      });
+
+      const result = await maker.listAgentSkills('pi', {
+        workingDir: repoRoot,
+        sessionId: 'large-skill',
+      });
+      expect(result.skills[0]).toMatchObject({
+        runtimeStatus: 'loaded',
+        runtimeCommandName: 'skill:large',
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
 
 describe('Session turn send guard', () => {

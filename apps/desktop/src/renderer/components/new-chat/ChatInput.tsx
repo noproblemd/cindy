@@ -216,6 +216,8 @@ import { Selection, TextSelection } from '@tiptap/pm/state';
 import * as sessionService from '@/lib/sessionService';
 import { getModelById } from '@/lib/modelDefinitions';
 import {
+  agentSkillInvocationForDispatch,
+  ambiguousPendingProjectSkillName,
   beginSlashCommandRosterLoad,
   EMPTY_SLASH_COMMANDS,
   failSlashCommandRosterLoad,
@@ -224,11 +226,13 @@ import {
   hasAvailableSlashCommand,
   hasUnavailableProjectSkillPreview,
   isSlashCommandUnavailable,
+  isSlashCommandSelectable,
   isSlashCommandRosterReady,
   loadAllCommands,
   nextAvailableSlashCommandIndex,
+  pendingProjectSkillForMessage,
   PI_RUNTIME_SKILL_RETRY_DELAYS_MS,
-  slashCommandInvocationName,
+  type AgentSkillInvocation,
   type SlashCommandRosterState,
   type UnifiedCommand,
 } from '@/lib/slashCommands';
@@ -398,6 +402,13 @@ interface ChatInputProps {
       pastedTextRanges?: PastedTextRange[];
       /** Exact local display ranges for slash commands confirmed by this composer. */
       slashCommandRanges?: SlashCommandRange[];
+      /** Palette identity awaiting proof from a newly created Pi runtime. */
+      pendingAgentSkillInvocation?: AgentSkillInvocation;
+      /** Discovered Pi project Skill selected before the New Maker runtime exists. */
+      pendingProjectSkillName?: string;
+      /** Absolute discovery path and project root used when rebinding into a new worktree. */
+      pendingProjectSkillPath?: string;
+      pendingProjectSkillRoot?: string;
       /**
        * New Maker 会异步创建会话并自己清理草稿，onSend 为保留编辑器
        * 始终返回 false。它在消息真正移交给新会话后调本回调，与
@@ -595,6 +606,10 @@ interface ChatInputProps {
    * 避免弹窗盖住 logo / worktree chips。
    */
   paletteMaxHeight?: number;
+  /** New Maker may select a discovered Pi project Skill that startup will load before send. */
+  allowPendingProjectSkillSelection?: boolean;
+  /** Base repository root used to bind a selected project Skill across worktree creation. */
+  pendingProjectSkillRoot?: string;
   /** Parent-owned drag state for full-page drop zones; mirrors the same hint inside the input card. */
   externalDragOver?: boolean;
   /** Composer drops stop propagation, so parent full-page drag state needs an explicit reset hook. */
@@ -985,6 +1000,8 @@ export function ChatInput({
   onProviderDidChange,
   attachmentState,
   paletteMaxHeight,
+  allowPendingProjectSkillSelection = false,
+  pendingProjectSkillRoot,
   externalDragOver = false,
   onComposerDropHandled,
   vendorKey,
@@ -3849,11 +3866,20 @@ export function ChatInput({
   useEffect(() => {
     setSlashFocus((current) => (
       current >= filteredCommands.length
-      || (filteredCommands[current] && isSlashCommandUnavailable(filteredCommands[current]))
-        ? firstAvailableSlashCommandIndex(filteredCommands)
+      || (
+        filteredCommands[current]
+        && !isSlashCommandSelectable(
+          filteredCommands[current],
+          allowPendingProjectSkillSelection,
+        )
+      )
+        ? firstAvailableSlashCommandIndex(
+            filteredCommands,
+            allowPendingProjectSkillSelection,
+          )
         : current
     ));
-  }, [filteredCommands]);
+  }, [allowPendingProjectSkillSelection, filteredCommands]);
   useEffect(() => {
     if (
       atFocus >= filteredAt.length ||
@@ -3961,7 +3987,12 @@ export function ChatInput({
         switch (e.key) {
           case 'ArrowDown':
             if (slashOpen && filteredCommands.length > 0) {
-              setSlashFocus((i) => nextAvailableSlashCommandIndex(filteredCommands, i, 1));
+              setSlashFocus((i) => nextAvailableSlashCommandIndex(
+                filteredCommands,
+                i,
+                1,
+                allowPendingProjectSkillSelection,
+              ));
               return true;
             }
             if (atOpen && filteredAt.length > 0) {
@@ -3971,7 +4002,12 @@ export function ChatInput({
             return false;
           case 'ArrowUp':
             if (slashOpen && filteredCommands.length > 0) {
-              setSlashFocus((i) => nextAvailableSlashCommandIndex(filteredCommands, i, -1));
+              setSlashFocus((i) => nextAvailableSlashCommandIndex(
+                filteredCommands,
+                i,
+                -1,
+                allowPendingProjectSkillSelection,
+              ));
               return true;
             }
             if (atOpen && filteredAt.length > 0) {
@@ -3987,9 +4023,21 @@ export function ChatInput({
                 if (trigger.kind === 'slash') setSuppressedSlashAt(trigger.from);
                 return true;
               }
-              if (isSlashCommandUnavailable(focusedCommand)) {
-                setSlashFocus(firstAvailableSlashCommandIndex(filteredCommands));
-                if (!hasAvailableSlashCommand(filteredCommands) && trigger.kind === 'slash') {
+              if (!isSlashCommandSelectable(
+                focusedCommand,
+                allowPendingProjectSkillSelection,
+              )) {
+                setSlashFocus(firstAvailableSlashCommandIndex(
+                  filteredCommands,
+                  allowPendingProjectSkillSelection,
+                ));
+                if (
+                  !hasAvailableSlashCommand(
+                    filteredCommands,
+                    allowPendingProjectSkillSelection,
+                  )
+                  && trigger.kind === 'slash'
+                ) {
                   setSuppressedSlashAt(trigger.from);
                 }
                 return true;
@@ -4039,7 +4087,7 @@ export function ChatInput({
         editor.isDestroyed ||
         trigger.kind !== 'slash' || composerMutationLockedRef.current ||
         editor.view.composing ||
-        isSlashCommandUnavailable(cmd)
+        !isSlashCommandSelectable(cmd, allowPendingProjectSkillSelection)
       ) {
         return;
       }
@@ -4094,7 +4142,7 @@ export function ChatInput({
               editor.schema,
               from,
               runEnd,
-              slashCommandInvocationName(cmd),
+              cmd.name,
             );
           }
           return true;
@@ -4104,7 +4152,13 @@ export function ChatInput({
         planModeEntry?.onToggle(!planModeEntry.enabled);
       }
     },
-    [editor, planModeCommandAvailable, planModeEntry, trigger],
+    [
+      allowPendingProjectSkillSelection,
+      editor,
+      planModeCommandAvailable,
+      planModeEntry,
+      trigger,
+    ],
   );
 
   const resolveEffectiveAtRange = useCallback((): { from: number; to: number } | null => {
@@ -4383,6 +4437,26 @@ export function ChatInput({
           slashCommandRanges,
           hostCapability: serializedHostCapability,
         } = serializedContent;
+        if (ambiguousPendingProjectSkillName(
+          serializedEditorText,
+          mergedCommands,
+          allowPendingProjectSkillSelection,
+        )) {
+          toast.warning(t('commandPalette.projectSkillUnavailableForNewTask'));
+          return;
+        }
+        const pendingProjectSkill = pendingProjectSkillForMessage(
+          serializedEditorText,
+          mergedCommands,
+          allowPendingProjectSkillSelection,
+        );
+        const slashCommandName = serializedEditorText.match(/^\/(\S+)/)?.[1]?.toLowerCase();
+        const pendingAgentSkillInvocation = agentSkillInvocationForDispatch(
+          serializedEditorText,
+          slashCommandName
+            ? mergedCommands.find((command) => command.name.toLowerCase() === slashCommandName)
+            : undefined,
+        );
         let editorText = serializedEditorText;
         let agentReferences = serializedAgentReferences;
         const attachmentsForSend = optimisticallyClearRemoteComposer
@@ -4932,6 +5006,16 @@ export function ChatInput({
               ...(agentReferences.length > 0 ? { agentReferences } : {}),
               ...(pastedTextRanges.length > 0 ? { pastedTextRanges } : {}),
               slashCommandRanges,
+              ...(pendingAgentSkillInvocation ? { pendingAgentSkillInvocation } : {}),
+              ...(pendingProjectSkill
+                ? {
+                    pendingProjectSkillName: pendingProjectSkill.name,
+                    ...(pendingProjectSkill.path
+                      ? { pendingProjectSkillPath: pendingProjectSkill.path }
+                      : {}),
+                    ...(pendingProjectSkillRoot ? { pendingProjectSkillRoot } : {}),
+                  }
+                : {}),
               ...(usedGhost ? { onAccepted: markRecentPluginUsage } : {}),
               ...(onRemoteOptimisticFailure ? { onRemoteOptimisticFailure } : {}),
               onDeferredAccepted,
@@ -7194,6 +7278,7 @@ export function ChatInput({
               }}
               onTooltipHoverChange={setPaletteTooltipHover}
               maxHeight={paletteMaxHeight}
+              allowPendingProjectSkillSelection={allowPendingProjectSkillSelection}
             />
           )}
 

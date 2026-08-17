@@ -118,7 +118,15 @@ import { emitAutoTitlePreview, emitAutoTitlePreviewCleared } from '@/lib/session
 import { NewGoalDialog } from '@/components/new-chat/NewGoalDialog';
 import { cleanupStagedChatAttachmentFiles } from '@/lib/chatAttachmentStageCleanup';
 import type { GoalLimitValues } from '@/components/new-chat/GoalAdvancedLimits';
-import { makerChatStore } from '@/lib/makerChatStore';
+import { buildCreateOptsForCurrentSession, makerChatStore } from '@/lib/makerChatStore';
+import {
+  PI_RUNTIME_SKILL_RETRY_DELAYS_MS,
+  resolvePendingPiProjectSkillForDispatch,
+  resolvePendingPiUserSkillForDispatch,
+  rollbackUnclaimedPiProjectSkillSession,
+  type AgentSkillInvocation,
+  type UnifiedCommand,
+} from '@/lib/slashCommands';
 import { worktreeCreationStore } from '@/lib/worktreeCreationStore';
 import { useRefreshWorktrees } from '@/contexts/WorktreeContext';
 import { crossAgentConvertService } from '@/lib/crossAgentConvertService';
@@ -687,6 +695,7 @@ export function NewMakerDraftRoute() {
   const [wtName, setWtName] = useState('');
   const [wtSourceBranch, setWtSourceBranch] = useState('');
   const [wtBaseRepo, setWtBaseRepo] = useState<string | null>(null);
+  const [projectRepoRoot, setProjectRepoRoot] = useState<string | null>(null);
   const [wtSupportsRecoveryKeyDiscard, setWtSupportsRecoveryKeyDiscard] = useState<boolean | null>(
     null,
   );
@@ -2048,6 +2057,7 @@ export function NewMakerDraftRoute() {
         wtBranchPreferenceErrorRef.current = false;
         setWtBranchPreferenceError(false);
         setWtBaseRepo(null);
+        setProjectRepoRoot(null);
         setWtSourceBranch('');
         setWtSupportsRecoveryKeyDiscard(null);
         setWtConfirmedIneligible(null);
@@ -2830,6 +2840,9 @@ export function NewMakerDraftRoute() {
     setWtSourceBranch('');
     setWtBaseRepo(baseRepo);
   }, [effectiveDeviceLinkDeviceId, wtBaseRepo]);
+  const handleProjectRepoRootChange = useCallback((repoRoot: string | null) => {
+    setProjectRepoRoot(repoRoot);
+  }, []);
   const handleWtRecoveryKeyDiscardSupportChange = useCallback((supported: boolean | null) => {
     setWtSupportsRecoveryKeyDiscard(supported);
   }, []);
@@ -2890,6 +2903,10 @@ export function NewMakerDraftRoute() {
         agentReferences?: AgentInputReference[];
         pastedTextRanges?: PastedTextRange[];
         slashCommandRanges?: SlashCommandRange[];
+        pendingAgentSkillInvocation?: AgentSkillInvocation;
+        pendingProjectSkillName?: string;
+        pendingProjectSkillPath?: string;
+        pendingProjectSkillRoot?: string;
         onAccepted?: () => void;
       },
     ): Promise<boolean | undefined> => {
@@ -3507,6 +3524,75 @@ export function NewMakerDraftRoute() {
                 // 才进入 1.6s 平滑期, overlay 从 "空 ChatView" 自然过渡到 "已在
                 // streaming 的 ChatView", 不暴露中间空窗。clear 时机见本 async 块末尾。
 
+                const preparePiRuntimeForWorktree = () => window.electronAPI.maker.createSession({
+                  id: newSession.id,
+                  ...buildCreateOptsForCurrentSession(
+                    newSession.id,
+                    model,
+                    effort,
+                    permissionMode,
+                    newDir,
+                  ),
+                  agentKind: 'pi',
+                  workingDir: newDir,
+                }).then(() => undefined);
+                const reloadPiSkillsForWorktree = async () => {
+                  const result = await window.electronAPI.maker.listAgentSkills('pi', {
+                    workingDir: newDir,
+                    sessionId: newSession.id,
+                    forceReload: true,
+                  });
+                  if (!result.success || !result.skills) return [];
+                  return result.skills.flatMap((skill): UnifiedCommand[] => (
+                    skill.scope === 'user' || skill.scope === 'repo'
+                      ? [{ ...skill, scope: skill.scope }]
+                      : []
+                  ));
+                };
+                let agentSkillInvocation: AgentSkillInvocation | undefined;
+                if (persistedAgentKind === 'pi' && opts?.pendingProjectSkillName) {
+                  if (!opts.pendingProjectSkillPath || !opts.pendingProjectSkillRoot) {
+                    worktreeCreationStore.clear(newSession.id);
+                    restoreFirstMessageDraft();
+                    toast.warning(t('commandPalette.projectSkillMissingInWorktree'));
+                    return;
+                  }
+                  const resolvedInvocation = await resolvePendingPiProjectSkillForDispatch({
+                    sessionId: newSession.id,
+                    commandName: opts.pendingProjectSkillName,
+                    sourceProjectRoot: opts.pendingProjectSkillRoot,
+                    sourceSkillPath: opts.pendingProjectSkillPath,
+                    targetProjectRoot: newDir,
+                    retryDelaysMs: PI_RUNTIME_SKILL_RETRY_DELAYS_MS,
+                    prepareRuntime: preparePiRuntimeForWorktree,
+                    reload: reloadPiSkillsForWorktree,
+                  });
+                  if (!resolvedInvocation) {
+                    worktreeCreationStore.clear(newSession.id);
+                    restoreFirstMessageDraft();
+                    toast.warning(t('commandPalette.projectSkillMissingInWorktree'));
+                    return;
+                  }
+                  agentSkillInvocation = resolvedInvocation;
+                } else if (
+                  persistedAgentKind === 'pi'
+                  && opts?.pendingAgentSkillInvocation?.scope === 'user'
+                ) {
+                  const resolvedInvocation = await resolvePendingPiUserSkillForDispatch({
+                    message,
+                    pendingInvocation: opts.pendingAgentSkillInvocation,
+                    prepareRuntime: preparePiRuntimeForWorktree,
+                    reload: reloadPiSkillsForWorktree,
+                    retryDelaysMs: PI_RUNTIME_SKILL_RETRY_DELAYS_MS,
+                  });
+                  if (!resolvedInvocation) {
+                    worktreeCreationStore.clear(newSession.id);
+                    restoreFirstMessageDraft();
+                    toast.warning(t('commandPalette.skillUnavailableForNewTask'));
+                    return;
+                  }
+                  agentSkillInvocation = resolvedInvocation;
+                }
                 let deferredUiAssignment: DeferredUiAssignment | undefined;
                 if (shouldEnableCollab) {
                   try {
@@ -3565,6 +3651,7 @@ export function NewMakerDraftRoute() {
                     ...(opts?.slashCommandRanges !== undefined
                       ? { slashCommandRanges: opts.slashCommandRanges }
                       : {}),
+                    ...(agentSkillInvocation ? { agentSkillInvocation } : {}),
                   },
                 );
                 if (accepted) {
@@ -3618,8 +3705,6 @@ export function NewMakerDraftRoute() {
             toastCreateSessionFailed();
             return;
           }
-          // 计划模式是一次性选择:随本次发送被消耗,草稿勾选同步熄灭。
-          if (effectivePlanMode) patchActivePrefs({ planMode: false });
           // 首条消息经 setPending → SessionView 自动发送,createOpts 读 chat store 的
           // planModeEnabled —— ensureInitialMessages 的行水合是异步的,必须先确定性
           // seed store,否则勾了计划模式的首条消息可能以 planMode:false 发出
@@ -3629,6 +3714,85 @@ export function NewMakerDraftRoute() {
             fastMode: effectiveFastMode,
             planModeEnabled: effectivePlanMode,
           });
+
+          let pendingAgentSkillInvocation: AgentSkillInvocation | undefined;
+          if (persistedAgentKind === 'pi' && opts?.pendingProjectSkillName) {
+            const rollbackUnclaimedSession = async () => {
+              await rollbackUnclaimedPiProjectSkillSession({
+                sessionId: newSession.id,
+                closeRuntime: () => window.electronAPI.maker.closeSession(
+                  newSession.id,
+                  { preserveWorkspace: true },
+                ),
+                markDeleted: () => sessionService.setStatus(
+                  newSession.id,
+                  'deleted',
+                ).then(() => undefined),
+                patchDeleted: () => sessionsStore.patchLocal(
+                  newSession.id,
+                  { status: 'deleted' },
+                ),
+                purgeRuntimeState: () => makerChatStore.purgeSession(newSession.id),
+              });
+            };
+            if (!workingDir || !opts.pendingProjectSkillPath || !opts.pendingProjectSkillRoot) {
+              await rollbackUnclaimedSession();
+              toast.warning(t('commandPalette.projectSkillUnavailableForNewTask'));
+              return;
+            }
+            let resolvedInvocation: AgentSkillInvocation | null;
+            try {
+              resolvedInvocation = await resolvePendingPiProjectSkillForDispatch({
+                sessionId: newSession.id,
+                commandName: opts.pendingProjectSkillName,
+                sourceProjectRoot: opts.pendingProjectSkillRoot,
+                sourceSkillPath: opts.pendingProjectSkillPath,
+                // No worktree rebind occurs on this path. Keep both sides rooted
+                // at the detected repository so ancestor `.agents/skills`
+                // entries remain provable when workingDir is a nested folder.
+                targetProjectRoot: opts.pendingProjectSkillRoot,
+                retryDelaysMs: PI_RUNTIME_SKILL_RETRY_DELAYS_MS,
+                prepareRuntime: () => window.electronAPI.maker.createSession({
+                  id: newSession.id,
+                  ...buildCreateOptsForCurrentSession(
+                    newSession.id,
+                    model,
+                    effort,
+                    permissionMode,
+                    workingDir,
+                  ),
+                  agentKind: 'pi',
+                  workingDir,
+                }).then(() => undefined),
+                reload: async () => {
+                  const result = await window.electronAPI.maker.listAgentSkills('pi', {
+                    workingDir,
+                    sessionId: newSession.id,
+                    forceReload: true,
+                  });
+                  if (!result.success || !result.skills) return [];
+                  return result.skills.flatMap((skill): UnifiedCommand[] => (
+                    skill.scope === 'user' || skill.scope === 'repo'
+                      ? [{ ...skill, scope: skill.scope }]
+                      : []
+                  ));
+                },
+              });
+            } catch (error) {
+              await rollbackUnclaimedSession();
+              throw error;
+            }
+            if (!resolvedInvocation) {
+              await rollbackUnclaimedSession();
+              toast.warning(t('commandPalette.projectSkillUnavailableForNewTask'));
+              return;
+            }
+            pendingAgentSkillInvocation = resolvedInvocation;
+          }
+
+          // 计划模式是一次性选择:只有首条消息已具备完整交接条件时才消费。
+          // Pi Skill catalog proof 失败会留在 /new，必须保持用户原选择可重试。
+          if (effectivePlanMode) patchActivePrefs({ planMode: false });
 
           // "创建即发送"路径:乐观回写 userSendAt 跳过 projectGrouping 的草稿兜底
           // (userSendAt==null && messages==0 → unclassified),否则新会话会先在
@@ -3693,6 +3857,9 @@ export function NewMakerDraftRoute() {
             ...(opts?.pastedTextRanges?.length ? { pastedTextRanges: opts.pastedTextRanges } : {}),
             ...(opts?.slashCommandRanges !== undefined
               ? { slashCommandRanges: opts.slashCommandRanges }
+              : {}),
+            ...(pendingAgentSkillInvocation
+              ? { agentSkillInvocation: pendingAgentSkillInvocation }
               : {}),
             ...(deferredUiAssignment ? { deferredUiAssignment } : {}),
           });
@@ -4576,6 +4743,7 @@ export function NewMakerDraftRoute() {
                   sourceBranch={wtSourceBranch}
                   onSourceBranchChange={handleWtSourceBranchChange}
                   onBaseRepoChange={handleWtBaseRepoChange}
+                  onProjectRepoRootChange={handleProjectRepoRootChange}
                   onRecoveryKeyDiscardSupportChange={handleWtRecoveryKeyDiscardSupportChange}
                   onConfirmedIneligibleChange={handleWtConfirmedIneligibleChange}
                   onSuggestedNameChange={handleWtNameChange}
@@ -4693,6 +4861,16 @@ export function NewMakerDraftRoute() {
                     }
                     narrowToolbar={isDraftToolbarNarrow}
                     paletteMaxHeight={240}
+                    allowPendingProjectSkillSelection={
+                      persistedAgentKind === 'pi'
+                      && !!effectiveWorkingDir
+                      && !!projectRepoRoot
+                      && !effectiveRemoteHostId
+                      && !isDeviceLinkDraft
+                    }
+                    pendingProjectSkillRoot={
+                      projectRepoRoot ?? undefined
+                    }
                     attachmentState={guardedAttachmentState}
                     draftKey={NEW_MAKER_DRAFT_KEY}
                     focusOnStorageKeyChange

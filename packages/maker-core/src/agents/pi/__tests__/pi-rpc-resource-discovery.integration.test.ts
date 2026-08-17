@@ -204,7 +204,12 @@ function canonicalPath(value: string): string {
 }
 
 async function createFixture(prefix = 'pi-rpc-fixture-'): Promise<Fixture> {
-  const root = mkdtempSync(path.join(tmpdir(), prefix));
+  // Keep the fixture's cwd and explicit Skill paths in one canonical namespace.
+  // macOS exposes the default temp root through `/var` while the filesystem
+  // resolves it through `/private/var`; mixing those spellings makes Pi report
+  // an in-project explicit Skill as temporary even though its identity is
+  // contained by cwd.
+  const root = realpathSync.native(mkdtempSync(path.join(tmpdir(), prefix)));
   fixtureRoots.push(root);
   const configHome = path.join(root, 'config-home');
   const repoRoot = path.join(root, 'repo');
@@ -868,9 +873,7 @@ describe.skipIf(!existsSync(PI_BINARY))('Pi v0.83.0 RPC resource discovery facts
         sourceInfo: expect.objectContaining({
           path: path.join(explicitSkill, 'SKILL.md'),
           source: 'local',
-          // Pi reports direct `--skill` paths as `project` on Windows and
-          // `temporary` on macOS.
-          scope: process.platform === 'win32' ? 'project' : 'temporary',
+          scope: 'project',
         }),
       }),
     ]));
@@ -934,9 +937,7 @@ describe.skipIf(!existsSync(PI_BINARY))('Pi v0.83.0 RPC resource discovery facts
           baseDir: path.dirname(explicitSkill),
           path: explicitSkill,
           source: 'local',
-          // Pi reports direct `--skill` paths as `project` on Windows and
-          // `temporary` on macOS.
-          scope: process.platform === 'win32' ? 'project' : 'temporary',
+          scope: 'project',
         }),
       }),
     ]));
@@ -969,9 +970,7 @@ describe.skipIf(!existsSync(PI_BINARY))('Pi v0.83.0 RPC resource discovery facts
       sourceInfo: {
         baseDir: first,
         source: 'local',
-        // The bundled Pi binary uses `project` on Windows and `temporary` on
-        // macOS for direct explicit paths.
-        scope: process.platform === 'win32' ? 'project' : 'temporary',
+        scope: 'project',
       },
     });
   });
