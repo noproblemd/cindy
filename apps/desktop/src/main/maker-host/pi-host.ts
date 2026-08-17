@@ -410,6 +410,29 @@ export async function readPiBundledModels(
   return pending;
 }
 
+function catalogCostForPiNative(cost: {
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+} | undefined): { input: number; output: number; cacheRead: number; cacheWrite: number } | undefined {
+  if (
+    !cost ||
+    (typeof cost.input !== 'number' &&
+      typeof cost.output !== 'number' &&
+      typeof cost.cacheRead !== 'number' &&
+      typeof cost.cacheWrite !== 'number')
+  ) {
+    return undefined;
+  }
+  return {
+    input: cost.input ?? 0,
+    output: cost.output ?? 0,
+    cacheRead: cost.cacheRead ?? 0,
+    cacheWrite: cost.cacheWrite ?? 0,
+  };
+}
+
 /**
  * Overlay Cindy's host-managed subscription endpoints onto PI's bundled
  * provider catalog. No model is copied into models.json unless the daily Cindy
@@ -460,6 +483,7 @@ export function buildPiSubscriptionNativeProviders(
           !!bundledModel &&
           bundledModel.api !== model.piApi;
         const preserved = isProtocolCorrection ? bundledModel : undefined;
+        const catalogCost = catalogCostForPiNative(model.cost);
         return {
           id: model.id,
           wireId,
@@ -468,6 +492,15 @@ export function buildPiSubscriptionNativeProviders(
           // stay untouched so their full bundled compat/pricing metadata survives;
           // only IDs proven absent from this exact PI binary are added.
           ...(sourceProviderId === 'openai' && isAnnotatedAddition
+            ? { catalogAddition: true }
+            : {}),
+          // SuperGrok 没有官方列模型通道，Cindy 目录是成员唯一来源。
+          // PI 二进制常常跟不上新 Grok id（grok-4.6）：inheritModels
+          // 会把没有 piApi 的行从 models.json 滤掉，spawn 靠 custom
+          // model id 能跑，set_model 却 fail-closed。只有探针成功且
+          // 这份结果里真有 xAI 行，才能把缺 id 当成有效证明；总表
+          // 非空但 xAI 被畸形数据整表跳过时，仍走 annotated-only。
+          ...(sourceProviderId === 'xai' && bundledModels != null && !bundledModel
             ? { catalogAddition: true }
             : {}),
           ...(sourceProviderId !== 'openai' &&
@@ -500,7 +533,11 @@ export function buildPiSubscriptionNativeProviders(
                   ),
                 }
               : {}),
-          ...(preserved?.cost ? { cost: { ...preserved.cost } } : {}),
+          ...(preserved?.cost
+            ? { cost: { ...preserved.cost } }
+            : catalogCost
+              ? { cost: catalogCost }
+              : {}),
           ...(preserved?.headers ? { headers: { ...preserved.headers } } : {}),
           ...(preserved?.compat ? { compat: structuredClone(preserved.compat) } : {}),
         };
